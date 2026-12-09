@@ -1,0 +1,157 @@
+{
+  "name": "rsibox-vscode",
+  "displayName": "RSIBox",
+  "description": "Manage RSIBox cloud GPU & CPU sandboxes and connect directly in VS Code via Remote Tunnels.",
+  "version": "0.1.0",
+  "publisher": "rsibox",
+  "license": "MIT",
+  "icon": "media/icon.png",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/BakeLab/rsibox-vscode"
+  },
+  "bugs": {
+    "url": "https://github.com/BakeLab/rsibox-vscode/issues"
+  },
+  "homepage": "https://rsibox.ai",
+  "categories": [
+    "Other",
+    "Machine Learning",
+    "Visualization"
+  ],
+  "keywords": [
+    "rsibox",
+    "sandbox",
+    "gpu",
+    "cloud",
+    "remote-tunnels",
+    "vscode"
+  ],
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "activationEvents": [
+    "onView:rsibox.controlCenter"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "rsibox",
+          "title": "RSIBox",
+          "icon": "media/rsibox-activity.svg"
+        }
+      ]
+    },
+    "views": {
+      "rsibox": [
+        {
+          "type": "webview",
+          "id": "rsibox.controlCenter",
+          "name": "Control Center"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "rsibox.refresh",
+        "title": "Refresh Boxes",
+        "category": "RSIBox"
+      },
+      {
+        "command": "rsibox.login",
+        "title": "Sign In",
+        "category": "RSIBox"
+      },
+      {
+        "command": "rsibox.logout",
+        "title": "Sign Out",
+        "category": "RSIBox"
+      },
+      {
+        "command": "rsibox.switchProject",
+        "title": "Switch Project",
+        "category": "RSIBox"
+      },
+      {
+        "command": "rsibox.createBox",
+        "title": "New Box",
+        "category": "RSIBox"
+      },
+      {
+        "command": "rsibox.openDesktop",
+        "title": "Open Box in Desktop VS Code",
+        "category": "RSIBox"
+      },
+      {
+        "command": "rsibox.openWeb",
+        "title": "Open Box in VS Code Web",
+        "category": "RSIBox"
+      },
+      {
+        "command": "rsibox.stopBox",
+        "title": "Stop Box",
+        "category": "RSIBox"
+      },
+      {
+        "command": "rsibox.installPackageSet",
+        "title": "Install Package Set",
+        "category": "RSIBox"
+      },
+      {
+        "command": "rsibox.uploadFile",
+        "title": "Upload File to Box",
+        "category": "RSIBox"
+      },
+      {
+        "command": "rsibox.downloadFile",
+        "title": "Download File from Box",
+        "category": "RSIBox"
+      },
+      {
+        "command": "rsibox.showOutput",
+        "title": "Show CLI Output",
+        "category": "RSIBox"
+      }
+    ],
+    "configuration": {
+      "title": "RSIBox",
+      "properties": {
+        "rsibox.cliPath": {
+          "type": "string",
+          "default": "rsibox",
+          "description": "Path to the rsibox CLI binary. Automatically falls back to 'rsi' if 'rsibox' is not found on PATH."
+        },
+        "rsibox.refreshIntervalSeconds": {
+          "type": "number",
+          "default": 15,
+          "minimum": 5,
+          "maximum": 300,
+          "description": "Auto-refresh interval in seconds while the RSIBox Control Center is visible."
+        },
+        "rsibox.defaultWorkspacePath": {
+          "type": "string",
+          "default": "/root/workspace",
+          "description": "Default remote folder path opened inside Desktop VS Code when connecting to a Box."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node esbuild.mjs",
+    "watch": "node esbuild.mjs --watch",
+    "test": "tsc -p tsconfig.test.json && node --test dist-test/test/*.test.js",
+    "package": "npx @vscode/vsce package --no-dependencies",
+    "vscode:prepublish": "npm run build"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^3.2.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.0"
+  }
+}
