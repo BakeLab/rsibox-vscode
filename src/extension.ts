@@ -17,11 +17,7 @@ import {
   type PackageSetName,
   type RsiboxBox,
 } from './parsers';
-import {
-  createVscodeJupyterHost,
-  JUPYTER_EXTENSION_ID,
-  RsiboxJupyterServerProvider,
-} from './jupyterServerProvider';
+import { JUPYTER_EXTENSION_ID, RsiboxJupyterServerProvider } from './jupyterServerProvider';
 import { RsiboxStatusBar } from './statusBar';
 
 const REMOTE_TUNNELS_EXTENSION_IDS = [
@@ -38,13 +34,11 @@ export function activate(context: vscode.ExtensionContext): void {
   const statusBar = new RsiboxStatusBar();
   const jupyterProvider = new RsiboxJupyterServerProvider({
     cli,
-    host: createVscodeJupyterHost(vscode),
+    vscode,
     log,
     getOffers: () => state.offers,
     getDefaultWorkspace: () => getConfig().get<string>('defaultWorkspacePath', '/root/workspace'),
-    onBoxesChanged: () => {
-      void refreshAll({ silent: true });
-    },
+    onBoxesChanged: () => void refreshAll({ silent: true }),
   });
 
   let state: ControlCenterState = {
@@ -668,13 +662,10 @@ export function activate(context: vscode.ExtensionContext): void {
   };
 
   const handleConnectJupyter = async (boxId?: string): Promise<void> => {
-    let box: RsiboxBox | undefined;
-    if (boxId) {
+    let box = boxId ? state.boxes.find((b) => b.id === boxId) : undefined;
+    if (boxId && !box) {
+      await refreshAll({ silent: true });
       box = state.boxes.find((b) => b.id === boxId);
-      if (!box) {
-        await refreshAll({ silent: true });
-        box = state.boxes.find((b) => b.id === boxId);
-      }
     }
     await jupyterProvider.connectJupyter(box);
   };

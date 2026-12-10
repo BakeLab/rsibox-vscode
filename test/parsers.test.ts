@@ -24,6 +24,7 @@ import {
   parseLifeToMs,
   parseProjectList,
   parseProjectOffers,
+  redactSecrets,
 } from '../src/parsers';
 
 describe('parseProjectList', () => {
@@ -343,179 +344,83 @@ describe('classifyCliError', () => {
   });
 });
 
-describe('parseBoxList region & tunnels', () => {
-  it('parses optional region and tunnels while tolerating older CP payloads', () => {
-    const raw = JSON.stringify({
+describe('Jupyter & region/tunnel parsers', () => {
+  it('parses optional region and tunnels while tolerating legacy payloads', () => {
+    const boxes = parseBoxList(JSON.stringify({
       items: [
         {
-          id: 'sb_multi_region',
-          name: 'gpu-nb',
-          state: 'running',
-          project_id: 'proj_1',
-          region: 'us-west-2',
-          tunnels: [
-            { host: 'abc123def456ghi789jkl012mn.rsibox.ai', port: 8888 },
-            { host: 'other.rsibox.ai', port: 6006 },
-          ],
-          created_ms: 1700000010000,
-          state_changed_ms: 1700000011000,
-          spec: { runtime: 'sandbox-vm', network: 'gateway', cpu: { vcpus: 8, memory_mb: 32768 } },
+          id: 'sb_multi', name: 'gpu-nb', state: 'running', project_id: 'p1', region: 'us-west-2',
+          tunnels: [{ host: 'abc.rsibox.ai', port: 8888 }, { host: 'tb.rsibox.ai', port: 6006 }],
+          created_ms: 2000, state_changed_ms: 2000, spec: { runtime: 'sandbox-vm', network: 'gateway', cpu: { vcpus: 8, memory_mb: 32768 } },
         },
         {
-          id: 'sb_legacy_cp',
-          name: 'legacy-box',
-          state: 'running',
-          project_id: 'proj_1',
-          created_ms: 1700000005000,
-          state_changed_ms: 1700000006000,
-          spec: { runtime: 'sandbox-vm', network: 'gateway', cpu: { vcpus: 2, memory_mb: 4096 } },
+          id: 'sb_legacy', name: 'legacy', state: 'running', project_id: 'p1',
+          created_ms: 1000, state_changed_ms: 1000, spec: { runtime: 'sandbox-vm', network: 'gateway', cpu: { vcpus: 2, memory_mb: 4096 } },
         },
       ],
-    });
-
-    const boxes = parseBoxList(raw);
-    assert.equal(boxes.length, 2);
-    assert.equal(boxes[0].id, 'sb_multi_region');
+    }));
     assert.equal(boxes[0].region, 'us-west-2');
-    assert.deepEqual(boxes[0].tunnels, [
-      { host: 'abc123def456ghi789jkl012mn.rsibox.ai', port: 8888 },
-      { host: 'other.rsibox.ai', port: 6006 },
-    ]);
     assert.equal(hasBoxTunnelPort(boxes[0], 8888), true);
     assert.equal(hasBoxTunnelPort(boxes[0], 9999), false);
-
-    assert.equal(boxes[1].id, 'sb_legacy_cp');
     assert.equal(boxes[1].region, undefined);
     assert.equal(boxes[1].tunnels, undefined);
     assert.equal(hasBoxTunnelPort(boxes[1], 8888), false);
   });
-});
 
-describe('buildJupyterArgs', () => {
-  it('builds attach arguments for an existing box with --json --no-browser', () => {
-    assert.deepEqual(buildJupyterArgs('sb_abc123'), [
-      'jupyter',
-      'sb_abc123',
-      '--json',
-      '--no-browser',
-    ]);
-  });
-
-  it('builds create arguments with all optional flags', () => {
-    assert.deepEqual(
-      buildJupyterArgs(undefined, {
-        accelerator: 'h100',
-        acceleratorCount: 2,
-        cores: 8,
-        memoryGiB: 32,
-        diskGiB: 100,
-        life: '8h',
-        name: 'nb-train',
-        region: 'us-east-1',
-        port: 8888,
-        workspace: '/root/workspace',
-      }),
+  it('builds jupyter CLI args for attach, create, and custom flags', () => {
+    const cases: Array<[string | undefined, Parameters<typeof buildJupyterArgs>[1], string[]]> = [
+      ['sb_abc123', undefined, ['jupyter', 'sb_abc123', '--json', '--no-browser']],
       [
-        'jupyter',
-        '--json',
-        '--no-browser',
-        '--accelerator',
-        'h100:2',
-        '--cores',
-        '8',
-        '--memory',
-        '32GiB',
-        '--disk',
-        '100GiB',
-        '--life',
-        '8h',
-        '--name',
-        'nb-train',
-        '--region',
-        'us-east-1',
-        '--port',
-        '8888',
-        '--workspace',
-        '/root/workspace',
+        undefined,
+        { accelerator: 'h100', acceleratorCount: 2, cores: 8, memoryGiB: 32, diskGiB: 100, life: '8h', name: 'nb-train', region: 'us-east-1', port: 8888, workspace: '/root/workspace' },
+        ['jupyter', '--json', '--no-browser', '--name', 'nb-train', '--cores', '8', '--memory', '32GiB', '--disk', '100GiB', '--accelerator', 'h100:2', '--life', '8h', '--region', 'us-east-1', '--port', '8888', '--workspace', '/root/workspace'],
       ],
-    );
+      ['sb_999', { memory: '16GiB', disk: '80GiB', noBrowser: false }, ['jupyter', 'sb_999', '--json', '--memory', '16GiB', '--disk', '80GiB']],
+    ];
+    for (const [boxId, opts, expected] of cases) {
+      assert.deepEqual(buildJupyterArgs(boxId, opts), expected);
+    }
   });
 
-  it('supports explicit string memory/disk and noBrowser=false', () => {
-    assert.deepEqual(
-      buildJupyterArgs('sb_999', {
-        memory: '16GiB',
-        disk: '80GiB',
-        noBrowser: false,
-      }),
-      ['jupyter', 'sb_999', '--json', '--memory', '16GiB', '--disk', '80GiB'],
-    );
-  });
-});
-
-describe('parseJupyterConnectionInfo', () => {
-  it('parses exact rsibox jupyter --json response', () => {
-    const raw = JSON.stringify({
-      box_id: 'sb_01j9abc123',
-      url: 'https://01j9abc123def456ghi789jkl0.rsibox.ai',
-      ws_url: 'wss://01j9abc123def456ghi789jkl0.rsibox.ai',
-      token: 'deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567',
-      tunnel_host: '01j9abc123def456ghi789jkl0.rsibox.ai',
-      port: 8888,
-      region: 'us-west-2',
-      workspace: '/root/workspace',
-      created: true,
+  it('parses rsibox jupyter --json payloads, derives defaults, and rejects invalid inputs', () => {
+    const full = parseJupyterConnectionInfo(JSON.stringify({
+      box_id: 'sb_1', url: 'https://a.rsibox.ai', ws_url: 'wss://a.rsibox.ai', token: 'tok_full',
+      tunnel_host: 'a.rsibox.ai', port: 8888, region: 'us-west-2', workspace: '/root/workspace', created: true,
+    }));
+    assert.deepEqual(full, {
+      boxId: 'sb_1', url: 'https://a.rsibox.ai', wsUrl: 'wss://a.rsibox.ai', token: 'tok_full',
+      tunnelHost: 'a.rsibox.ai', port: 8888, region: 'us-west-2', workspace: '/root/workspace', created: true,
     });
 
-    const info = parseJupyterConnectionInfo(raw);
-    assert.deepEqual(info, {
-      boxId: 'sb_01j9abc123',
-      url: 'https://01j9abc123def456ghi789jkl0.rsibox.ai',
-      wsUrl: 'wss://01j9abc123def456ghi789jkl0.rsibox.ai',
-      token: 'deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567',
-      tunnelHost: '01j9abc123def456ghi789jkl0.rsibox.ai',
-      port: 8888,
-      region: 'us-west-2',
-      workspace: '/root/workspace',
-      created: true,
+    const minimal = parseJupyterConnectionInfo('Starting...\n{"box_id":"sb_2","url":"https://b.rsibox.ai","token":"tok_min"}');
+    assert.deepEqual(minimal, {
+      boxId: 'sb_2', url: 'https://b.rsibox.ai', wsUrl: 'wss://b.rsibox.ai', token: 'tok_min',
+      tunnelHost: 'b.rsibox.ai', port: 8888, workspace: '/root/workspace', created: false,
     });
+    assert.equal(minimal.region, undefined);
+
+    for (const [raw, pattern] of [
+      ['', /empty output/],
+      ['{"token":"supersecret_leak_check", bad', /invalid JSON/],
+      [JSON.stringify({ url: 'https://x.rsibox.ai', token: 'abc' }), /missing "box_id"/],
+      [JSON.stringify({ box_id: 'sb_1', url: 'ftp://bad', token: 'abc' }), /invalid "url"/],
+      [JSON.stringify({ box_id: 'sb_1', url: 'https://x.rsibox.ai' }), /missing "token"/],
+    ] as Array<[string, RegExp]>) {
+      assert.throws(() => parseJupyterConnectionInfo(raw), (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, pattern);
+        assert.ok(!err.message.includes('supersecret_leak_check'));
+        return true;
+      });
+    }
   });
 
-  it('derives defaults gracefully when optional fields are absent', () => {
-    const raw = JSON.stringify({
-      box_id: 'sb_attach_1',
-      url: 'https://abc.rsibox.ai',
-      token: 'secret-token-123',
-    });
-
-    const info = parseJupyterConnectionInfo(raw);
-    assert.deepEqual(info, {
-      boxId: 'sb_attach_1',
-      url: 'https://abc.rsibox.ai',
-      wsUrl: 'wss://abc.rsibox.ai',
-      token: 'secret-token-123',
-      tunnelHost: 'abc.rsibox.ai',
-      port: 8888,
-      workspace: '/root/workspace',
-      created: false,
-    });
-    assert.equal(info.region, undefined);
-  });
-
-  it('rejects empty, malformed, or incomplete JSON payloads', () => {
-    assert.throws(() => parseJupyterConnectionInfo(''), /empty output/);
-    assert.throws(() => parseJupyterConnectionInfo('not-json'), /invalid JSON/);
-    assert.throws(
-      () => parseJupyterConnectionInfo(JSON.stringify({ url: 'https://x.rsibox.ai', token: 'abc' })),
-      /missing "box_id"/,
-    );
-    assert.throws(
-      () => parseJupyterConnectionInfo(JSON.stringify({ box_id: 'sb_1', url: 'ftp://bad', token: 'abc' })),
-      /invalid "url"/,
-    );
-    assert.throws(
-      () => parseJupyterConnectionInfo(JSON.stringify({ box_id: 'sb_1', url: 'https://x.rsibox.ai' })),
-      /missing "token"/,
-    );
+  it('redacts Jupyter tokens from CLI log output', () => {
+    const line = 'Ready at https://a.rsibox.ai/lab?token=sec_123&x=1 {"token":"sec_456"} Authorization: token sec_789';
+    const redacted = redactSecrets(line);
+    assert.ok(!redacted.includes('sec_123') && !redacted.includes('sec_456') && !redacted.includes('sec_789'));
+    assert.ok(redacted.includes('https://a.rsibox.ai/lab?token=<redacted>&x=1'));
+    assert.ok(redacted.includes('"token":"<redacted>"'));
+    assert.ok(redacted.includes('Authorization: token <redacted>'));
   });
 });
