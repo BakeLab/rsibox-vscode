@@ -12,671 +12,268 @@ export const JUPYTER_EXTENSION_ID = 'ms-toolsai.jupyter';
 export const RSIBOX_JUPYTER_COLLECTION_ID = 'rsibox-gpu';
 export const RSIBOX_JUPYTER_COLLECTION_LABEL = 'RSIBox GPU Sandboxes';
 export const JUPYTER_DEFAULT_PORT = 8888;
-export const DEFAULT_CONNECTION_CACHE_TTL_MS = 5 * 60_000;
 export const CREATE_JUPYTER_SANDBOX_COMMAND_LABEL = '$(add) Create New RSIBox GPU Sandbox for Jupyter...';
-
-/**
- * Lightweight type declarations matching Microsoft's official
- * `@vscode/jupyter-extension` (`ms-toolsai.jupyter`) public API,
- * keeping zero runtime npm dependencies.
- */
-export interface JupyterServerConnectionInformation {
-  readonly baseUrl: vscode.Uri;
-  readonly token?: string;
-  readonly headers?: Record<string, string>;
-}
 
 export interface JupyterServer {
   readonly id: string;
   readonly label: string;
-  readonly connectionInformation?: JupyterServerConnectionInformation;
+  readonly connectionInformation?: { readonly baseUrl: vscode.Uri; readonly token?: string; readonly headers?: Record<string, string> };
 }
-
+export interface JupyterServerCommand { label: string; description?: string; canBeAutoSelected?: boolean; }
+export interface JupyterServerCommandProvider {
+  provideCommands(value: string | undefined, token: vscode.CancellationToken): vscode.ProviderResult<JupyterServerCommand[]>;
+  handleCommand(command: JupyterServerCommand, token: vscode.CancellationToken): vscode.ProviderResult<JupyterServer>;
+}
 export interface JupyterServerProvider {
   onDidChangeServers?: vscode.Event<void>;
   provideJupyterServers(token: vscode.CancellationToken): vscode.ProviderResult<JupyterServer[]>;
   resolveJupyterServer(server: JupyterServer, token: vscode.CancellationToken): vscode.ProviderResult<JupyterServer>;
 }
-
-export interface JupyterServerCommand {
-  label: string;
-  description?: string;
-  canBeAutoSelected?: boolean;
-}
-
-export interface JupyterServerCommandProvider {
-  provideCommands(
-    value: string | undefined,
-    token: vscode.CancellationToken,
-  ): vscode.ProviderResult<JupyterServerCommand[]>;
-  handleCommand(
-    command: JupyterServerCommand,
-    token: vscode.CancellationToken,
-  ): vscode.ProviderResult<JupyterServer>;
-}
-
 export interface JupyterServerCollection extends vscode.Disposable {
   readonly id: string;
   label: string;
   documentation?: vscode.Uri;
   commandProvider?: JupyterServerCommandProvider;
 }
-
 export interface JupyterExtensionApi {
-  createJupyterServerCollection(
-    id: string,
-    label: string,
-    serverProvider: JupyterServerProvider,
-  ): JupyterServerCollection;
+  createJupyterServerCollection(id: string, label: string, serverProvider: JupyterServerProvider): JupyterServerCollection;
 }
-
 export interface JupyterCliClient {
   listBoxes(): Promise<RsiboxBox[]>;
-  startJupyter(
-    boxId?: string,
-    opts?: JupyterStartOptions,
-    callbacks?: { onLine?: (line: string) => void; signal?: AbortSignal },
-  ): Promise<JupyterConnectionInfo>;
+  startJupyter(boxId?: string, opts?: JupyterStartOptions, callbacks?: { onLine?: (line: string) => void; signal?: AbortSignal }): Promise<JupyterConnectionInfo>;
 }
-
-export interface SimpleEventEmitter<T> extends vscode.Disposable {
-  readonly event: vscode.Event<T>;
-  fire(data: T): void;
-}
-
-export interface JupyterExtensionHandle {
-  readonly isActive: boolean;
-  readonly exports?: unknown;
-  activate(): Thenable<unknown>;
-}
-
-export interface JupyterHostAdapter {
-  parseUri(value: string): vscode.Uri;
-  createEmitter<T>(): SimpleEventEmitter<T>;
-  createCancellationError(): Error;
-  getJupyterExtension(): JupyterExtensionHandle | undefined;
-  hasActiveNotebookEditor(): boolean;
-  executeCommand<T = unknown>(command: string, ...args: unknown[]): Thenable<T>;
-  showQuickPick<T extends vscode.QuickPickItem>(
-    items: readonly T[],
-    options: vscode.QuickPickOptions,
-  ): Thenable<T | undefined>;
-  showInputBox(options: vscode.InputBoxOptions): Thenable<string | undefined>;
-  showInformationMessage<T extends string>(message: string, ...items: T[]): Thenable<T | undefined>;
-  showWarningMessage<T extends string>(message: string, ...items: T[]): Thenable<T | undefined>;
-  showErrorMessage<T extends string>(message: string, ...items: T[]): Thenable<T | undefined>;
-  withProgress<T>(
-    title: string,
-    task: (report: (message: string) => void, token: vscode.CancellationToken) => Thenable<T>,
-  ): Thenable<T>;
-  copyToClipboard(text: string): Thenable<void>;
-  openExternal(uri: vscode.Uri): Thenable<boolean>;
-}
-
 export interface RsiboxJupyterProviderOptions {
   cli: JupyterCliClient;
-  host: JupyterHostAdapter;
+  vscode: typeof vscode;
   log?: (line: string) => void;
   getOffers?: () => RsiboxProjectOffers | null;
   getDefaultWorkspace?: () => string;
   onBoxesChanged?: () => void;
-  cacheTtlMs?: number;
-  now?: () => number;
 }
 
-interface CachedConnection {
-  server: JupyterServer;
-  info: JupyterConnectionInfo;
-  cachedAtMs: number;
-}
+const formatLabel = (name: string, parts: Array<string | null | undefined | false>): string => {
+  const details = parts.filter((p): p is string => Boolean(p));
+  return details.length > 0 ? `${name} (${details.join(' · ')})` : name;
+};
 
-export function formatJupyterServerLabel(box: RsiboxBox): string {
-  const baseName = box.name || box.id.slice(0, 12);
-  const details: string[] = [];
+export const formatJupyterServerLabel = (box: RsiboxBox): string =>
+  formatLabel(box.name || box.id.slice(0, 12), [
+    formatAccelerator(box.accelerator),
+    box.region && `[${box.region}]`,
+    hasBoxTunnelPort(box, JUPYTER_DEFAULT_PORT) && `Jupyter :${JUPYTER_DEFAULT_PORT}`,
+  ]);
 
-  const gpu = formatAccelerator(box.accelerator);
-  if (gpu) {
-    details.push(gpu);
-  }
-  if (box.region) {
-    details.push(`[${box.region}]`);
-  }
-  if (hasBoxTunnelPort(box, JUPYTER_DEFAULT_PORT)) {
-    details.push(`Jupyter :${JUPYTER_DEFAULT_PORT}`);
-  }
-
-  return details.length > 0 ? `${baseName} (${details.join(' · ')})` : baseName;
-}
-
-export function formatCreatedJupyterServerLabel(info: JupyterConnectionInfo, requestedName?: string, accelerator?: string): string {
-  const baseName = requestedName?.trim() || info.boxId.slice(0, 12);
-  const details: string[] = [];
-  if (accelerator?.trim()) {
-    details.push(accelerator.trim().toUpperCase());
-  }
-  if (info.region) {
-    details.push(`[${info.region}]`);
-  }
-  details.push(`Jupyter :${info.port}`);
-  return `${baseName} (${details.join(' · ')})`;
-}
-
-export function buildJupyterConnectionInfo(
-  info: JupyterConnectionInfo,
-  parseUri: (value: string) => vscode.Uri,
-): JupyterServerConnectionInformation {
-  return {
-    baseUrl: parseUri(info.url),
-    token: info.token,
-    headers: {
-      Authorization: `token ${info.token}`,
-    },
-  };
-}
-
-export function isJupyterExtensionApi(exports: unknown): exports is JupyterExtensionApi {
-  return (
-    Boolean(exports) &&
-    typeof exports === 'object' &&
-    typeof (exports as Partial<JupyterExtensionApi>).createJupyterServerCollection === 'function'
-  );
-}
-
-function linkCancellation(
-  token: vscode.CancellationToken,
-  abortController: AbortController,
-): vscode.Disposable {
-  if (token.isCancellationRequested) {
-    abortController.abort();
-    return { dispose: () => undefined };
-  }
-  return token.onCancellationRequested(() => abortController.abort());
-}
+const NOOP_TOKEN: vscode.CancellationToken = { isCancellationRequested: false, onCancellationRequested: () => ({ dispose: () => undefined }) };
 
 export class RsiboxJupyterServerProvider
   implements JupyterServerProvider, JupyterServerCommandProvider, vscode.Disposable
 {
-  private readonly cli: JupyterCliClient;
-  private readonly host: JupyterHostAdapter;
-  private readonly log: (line: string) => void;
-  private readonly getOffers: () => RsiboxProjectOffers | null;
-  private readonly getDefaultWorkspace: () => string;
-  private readonly onBoxesChanged?: () => void;
-  private readonly cacheTtlMs: number;
-  private readonly now: () => number;
-
-  private readonly changeEmitter: SimpleEventEmitter<void>;
-  private readonly connectionCache = new Map<string, CachedConnection>();
+  private readonly changeEmitter: vscode.EventEmitter<void>;
+  private readonly cache = new Map<string, { server: JupyterServer; info: JupyterConnectionInfo }>();
   private collection: JupyterServerCollection | undefined;
   private registering: Promise<boolean> | null = null;
-
   readonly onDidChangeServers: vscode.Event<void>;
 
-  constructor(options: RsiboxJupyterProviderOptions) {
-    this.cli = options.cli;
-    this.host = options.host;
-    this.log = options.log ?? (() => undefined);
-    this.getOffers = options.getOffers ?? (() => null);
-    this.getDefaultWorkspace = options.getDefaultWorkspace ?? (() => '/root/workspace');
-    this.onBoxesChanged = options.onBoxesChanged;
-    this.cacheTtlMs = options.cacheTtlMs ?? DEFAULT_CONNECTION_CACHE_TTL_MS;
-    this.now = options.now ?? (() => Date.now());
-
-    this.changeEmitter = this.host.createEmitter<void>();
+  constructor(private readonly opts: RsiboxJupyterProviderOptions) {
+    this.changeEmitter = new opts.vscode.EventEmitter<void>();
     this.onDidChangeServers = this.changeEmitter.event;
   }
 
-  get isRegistered(): boolean {
-    return this.collection !== undefined;
-  }
+  get isRegistered(): boolean { return this.collection !== undefined; }
+  getCachedConnection(boxId: string): JupyterConnectionInfo | undefined { return this.cache.get(boxId)?.info; }
+  invalidateBox(boxId: string): void { this.cache.delete(boxId); this.changeEmitter.fire(); }
+  invalidateAll(): void { this.cache.clear(); this.changeEmitter.fire(); }
+  notifyServersChanged(): void { this.changeEmitter.fire(); }
 
-  getCachedConnection(boxId: string): JupyterConnectionInfo | undefined {
-    const cached = this.getValidCacheEntry(boxId);
-    return cached?.info;
-  }
-
-  /**
-   * Soft-integrates with `ms-toolsai.jupyter`. Safe to call multiple times:
-   * returns `false` without throwing when the Jupyter extension is not installed
-   * or does not expose `createJupyterServerCollection`.
-   */
   async registerIfAvailable(): Promise<boolean> {
-    if (this.collection) {
-      return true;
-    }
-    if (this.registering) {
-      return this.registering;
-    }
-
-    const run = async (): Promise<boolean> => {
-      const ext = this.host.getJupyterExtension();
-      if (!ext) {
-        this.log(`[jupyter] ${JUPYTER_EXTENSION_ID} not installed; skipping JupyterServerCollection registration.`);
-        return false;
-      }
-
+    if (this.collection) return true;
+    if (this.registering) return this.registering;
+    const { vscode: vs, log } = this.opts;
+    this.registering = (async () => {
+      const ext = vs.extensions.getExtension(JUPYTER_EXTENSION_ID);
+      if (!ext) { log?.(`[jupyter] ${JUPYTER_EXTENSION_ID} not installed; skipping.`); return false; }
       try {
-        const exportsObj = ext.isActive ? ext.exports : await ext.activate();
-        if (!isJupyterExtensionApi(exportsObj)) {
-          this.log(`[jupyter] ${JUPYTER_EXTENSION_ID} does not expose createJupyterServerCollection; skipping.`);
+        const api = (ext.isActive ? ext.exports : await ext.activate()) as Partial<JupyterExtensionApi> | undefined;
+        if (typeof api?.createJupyterServerCollection !== 'function') {
+          log?.(`[jupyter] ${JUPYTER_EXTENSION_ID} missing createJupyterServerCollection.`);
           return false;
         }
-
-        const collection = exportsObj.createJupyterServerCollection(
-          RSIBOX_JUPYTER_COLLECTION_ID,
-          RSIBOX_JUPYTER_COLLECTION_LABEL,
-          this,
-        );
-        collection.documentation = this.host.parseUri('https://rsibox.ai');
-        collection.commandProvider = this;
-        this.collection = collection;
-        this.log(`[jupyter] Registered JupyterServerCollection "${RSIBOX_JUPYTER_COLLECTION_ID}".`);
+        this.collection = api.createJupyterServerCollection(RSIBOX_JUPYTER_COLLECTION_ID, RSIBOX_JUPYTER_COLLECTION_LABEL, this);
+        this.collection.documentation = vs.Uri.parse('https://rsibox.ai');
+        this.collection.commandProvider = this;
+        log?.(`[jupyter] Registered "${RSIBOX_JUPYTER_COLLECTION_ID}".`);
         return true;
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        this.log(`[jupyter] Failed to register JupyterServerCollection: ${msg}`);
+        log?.(`[jupyter] Registration failed: ${err instanceof Error ? err.message : String(err)}`);
         return false;
       }
-    };
-
-    this.registering = run().finally(() => {
-      this.registering = null;
-    });
+    })().finally(() => { this.registering = null; });
     return this.registering;
   }
 
-  invalidateBox(boxId: string): void {
-    this.connectionCache.delete(boxId);
-    this.changeEmitter.fire();
-  }
-
-  invalidateAll(): void {
-    this.connectionCache.clear();
-    this.changeEmitter.fire();
-  }
-
-  notifyServersChanged(): void {
-    this.changeEmitter.fire();
-  }
-
   async provideJupyterServers(token: vscode.CancellationToken): Promise<JupyterServer[]> {
-    if (token.isCancellationRequested) {
-      return [];
-    }
-
+    if (token.isCancellationRequested) return [];
     let boxes: RsiboxBox[];
-    try {
-      boxes = await this.cli.listBoxes();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.log(`[jupyter] Failed to list boxes for kernel picker: ${msg}`);
+    try { boxes = await this.opts.cli.listBoxes(); } catch (err) {
+      this.opts.log?.(`[jupyter] Failed to list boxes: ${err instanceof Error ? err.message : String(err)}`);
       return [];
     }
-
-    if (token.isCancellationRequested) {
-      return [];
-    }
-
-    const running = boxes.filter((box) => box.state === 'running');
-    const runningIds = new Set(running.map((box) => box.id));
-
-    // Evict cached connections for boxes that are no longer running
-    for (const cachedId of this.connectionCache.keys()) {
-      if (!runningIds.has(cachedId)) {
-        this.connectionCache.delete(cachedId);
-      }
-    }
-
-    // Highlight boxes already exposing port 8888 first, then GPU boxes, then newest
-    running.sort((a, b) => {
-      const aJupyter = hasBoxTunnelPort(a, JUPYTER_DEFAULT_PORT) ? 0 : 1;
-      const bJupyter = hasBoxTunnelPort(b, JUPYTER_DEFAULT_PORT) ? 0 : 1;
-      if (aJupyter !== bJupyter) {
-        return aJupyter - bJupyter;
-      }
-      const aGpu = a.accelerator ? 0 : 1;
-      const bGpu = b.accelerator ? 0 : 1;
-      if (aGpu !== bGpu) {
-        return aGpu - bGpu;
-      }
-      return b.createdMs - a.createdMs;
-    });
-
-    return running.map((box) => ({
-      id: box.id,
-      label: formatJupyterServerLabel(box),
-    }));
-  }
-
-  async resolveJupyterServer(
-    server: JupyterServer,
-    token: vscode.CancellationToken,
-  ): Promise<JupyterServer> {
-    if (token.isCancellationRequested) {
-      throw this.host.createCancellationError();
-    }
-
-    const cached = this.getValidCacheEntry(server.id);
-    if (cached) {
-      return {
-        ...cached.server,
-        label: server.label || cached.server.label,
-      };
-    }
-
-    const workspace = this.getDefaultWorkspace().trim() || '/root/workspace';
-    const info = await this.startJupyterWithProgress(
-      `Starting Jupyter server on ${server.label}…`,
-      server.id,
-      { noBrowser: true, workspace },
-      token,
+    if (token.isCancellationRequested) return [];
+    const running = boxes.filter((b) => b.state === 'running');
+    const runningIds = new Set(running.map((b) => b.id));
+    for (const id of this.cache.keys()) if (!runningIds.has(id)) this.cache.delete(id);
+    running.sort((a, b) =>
+      (hasBoxTunnelPort(b, JUPYTER_DEFAULT_PORT) ? 1 : 0) - (hasBoxTunnelPort(a, JUPYTER_DEFAULT_PORT) ? 1 : 0) ||
+      (b.accelerator ? 1 : 0) - (a.accelerator ? 1 : 0) ||
+      b.createdMs - a.createdMs,
     );
-
-    const resolved: JupyterServer = {
-      id: info.boxId || server.id,
-      label: server.label,
-      connectionInformation: buildJupyterConnectionInfo(info, (u) => this.host.parseUri(u)),
-    };
-
-    this.connectionCache.set(resolved.id, {
-      server: resolved,
-      info,
-      cachedAtMs: this.now(),
-    });
-    return resolved;
+    return running.map((box) => ({ id: box.id, label: formatJupyterServerLabel(box) }));
   }
 
-  provideCommands(
-    _value: string | undefined,
-    token: vscode.CancellationToken,
-  ): JupyterServerCommand[] {
-    if (token.isCancellationRequested) {
-      return [];
-    }
-    return [
-      {
-        label: CREATE_JUPYTER_SANDBOX_COMMAND_LABEL,
-        description: 'Launch a new RSIBox GPU sandbox and attach directly to this notebook',
-      },
-    ];
+  async resolveJupyterServer(server: JupyterServer, token: vscode.CancellationToken): Promise<JupyterServer> {
+    if (token.isCancellationRequested) throw new this.opts.vscode.CancellationError();
+    const cached = this.cache.get(server.id);
+    if (cached) return { ...cached.server, label: server.label || cached.server.label };
+    const info = await this.startWithProgress(`Starting Jupyter server on ${server.label}…`, server.id, { noBrowser: true, workspace: this.defaultWorkspace() }, token);
+    return this.cacheServer(info, info.boxId || server.id, server.label);
   }
 
-  async handleCommand(
-    command: JupyterServerCommand,
-    token: vscode.CancellationToken,
-  ): Promise<JupyterServer | undefined> {
-    if (command.label !== CREATE_JUPYTER_SANDBOX_COMMAND_LABEL) {
-      return undefined;
-    }
-    if (token.isCancellationRequested) {
-      throw this.host.createCancellationError();
-    }
+  provideCommands(_value: string | undefined, token: vscode.CancellationToken): JupyterServerCommand[] {
+    return token.isCancellationRequested
+      ? []
+      : [{ label: CREATE_JUPYTER_SANDBOX_COMMAND_LABEL, description: 'Launch a new RSIBox GPU sandbox and attach directly to this notebook' }];
+  }
 
-    const offers = this.getOffers();
-    const offeredGpus = offers?.gpus?.offered ?? [];
-
-    interface ComputeQuickPickItem extends vscode.QuickPickItem {
-      accelerator?: string;
-    }
-
-    const computeItems: ComputeQuickPickItem[] = [
-      ...offeredGpus.map((gpu) => ({
+  async handleCommand(command: JupyterServerCommand, token: vscode.CancellationToken): Promise<JupyterServer | undefined> {
+    if (command.label !== CREATE_JUPYTER_SANDBOX_COMMAND_LABEL) return undefined;
+    if (token.isCancellationRequested) throw new this.opts.vscode.CancellationError();
+    const { vscode: vs } = this.opts;
+    const gpus = this.opts.getOffers?.()?.gpus?.offered ?? [];
+    const items: Array<vscode.QuickPickItem & { accelerator?: string }> = [
+      ...(gpus.length > 0 ? gpus : ['h100']).map((gpu) => ({
         label: `$(chip) ${gpu.toUpperCase()} GPU`,
         description: `Create new ${gpu.toUpperCase()} sandbox with Jupyter`,
         accelerator: gpu,
       })),
-      ...(offeredGpus.length === 0
-        ? [
-            {
-              label: '$(chip) Default GPU (h100)',
-              description: 'Create new GPU sandbox with Jupyter',
-              accelerator: 'h100',
-            },
-          ]
-        : []),
-      {
-        label: '$(vm) CPU Only',
-        description: 'Create new CPU sandbox with Jupyter',
-        accelerator: undefined,
-      },
+      { label: '$(vm) CPU Only', description: 'Create new CPU sandbox with Jupyter' },
     ];
-
-    const pickedCompute = await this.host.showQuickPick(computeItems, {
-      title: 'Create New RSIBox Sandbox for Jupyter',
-      placeHolder: 'Select compute accelerator for the new Jupyter sandbox',
-    });
-    if (!pickedCompute) {
-      // Returning undefined navigates back to the Kernel Picker per @vscode/jupyter-extension contract
-      return undefined;
-    }
-
-    if (token.isCancellationRequested) {
-      throw this.host.createCancellationError();
-    }
-
-    const rawName = await this.host.showInputBox({
+    const picked = await vs.window.showQuickPick(items, { title: 'Create New RSIBox Sandbox for Jupyter', placeHolder: 'Select compute accelerator for the new Jupyter sandbox' });
+    if (!picked) return undefined;
+    if (token.isCancellationRequested) throw new vs.CancellationError();
+    const rawName = await vs.window.showInputBox({
       title: 'Sandbox Name (optional)',
       prompt: 'Enter a name for the new RSIBox Jupyter sandbox, or press Enter for an auto-generated name',
-      placeHolder: pickedCompute.accelerator ? `jupyter-${pickedCompute.accelerator}` : 'jupyter-cpu',
+      placeHolder: picked.accelerator ? `jupyter-${picked.accelerator}` : 'jupyter-cpu',
     });
-    if (rawName === undefined) {
-      return undefined;
-    }
-
-    const workspace = this.getDefaultWorkspace().trim() || '/root/workspace';
-    const opts: JupyterStartOptions = {
-      noBrowser: true,
-      workspace,
-      ...(pickedCompute.accelerator ? { accelerator: pickedCompute.accelerator } : {}),
-      ...(rawName.trim() ? { name: rawName.trim() } : {}),
-    };
-
-    const title = pickedCompute.accelerator
-      ? `Creating ${pickedCompute.accelerator.toUpperCase()} RSIBox for Jupyter…`
-      : 'Creating RSIBox for Jupyter…';
-
-    const info = await this.startJupyterWithProgress(title, undefined, opts, token);
-    const label = formatCreatedJupyterServerLabel(info, rawName, pickedCompute.accelerator);
-    const resolved: JupyterServer = {
-      id: info.boxId,
-      label,
-      connectionInformation: buildJupyterConnectionInfo(info, (u) => this.host.parseUri(u)),
-    };
-
-    this.connectionCache.set(resolved.id, {
-      server: resolved,
-      info,
-      cachedAtMs: this.now(),
-    });
+    if (rawName === undefined) return undefined;
+    const name = rawName.trim();
+    const info = await this.startWithProgress(
+      picked.accelerator ? `Creating ${picked.accelerator.toUpperCase()} RSIBox for Jupyter…` : 'Creating RSIBox for Jupyter…',
+      undefined,
+      { noBrowser: true, workspace: this.defaultWorkspace(), ...(picked.accelerator ? { accelerator: picked.accelerator } : {}), ...(name ? { name } : {}) },
+      token,
+    );
+    const label = formatLabel(name || info.boxId.slice(0, 12), [picked.accelerator?.toUpperCase(), info.region && `[${info.region}]`, `Jupyter :${info.port}`]);
+    const resolved = this.cacheServer(info, info.boxId, label);
     this.changeEmitter.fire();
-    this.onBoxesChanged?.();
+    this.opts.onBoxesChanged?.();
     return resolved;
   }
 
-  /**
-   * Implements `rsibox.connectJupyter`.
-   * Gracefully guides installation when `ms-toolsai.jupyter` is missing,
-   * or pre-warms a box and opens the native Notebook Kernel Picker.
-   */
   async connectJupyter(box?: RsiboxBox): Promise<void> {
-    const ext = this.host.getJupyterExtension();
-    if (!ext) {
-      const actions: string[] = ['Install Jupyter Extension'];
-      if (box && box.state === 'running') {
-        actions.push('Start & Copy URL');
-      }
-      const choice = await this.host.showWarningMessage(
+    const { vscode: vs } = this.opts;
+    if (!vs.extensions.getExtension(JUPYTER_EXTENSION_ID)) {
+      const choice = await vs.window.showWarningMessage(
         'The Microsoft Jupyter extension (ms-toolsai.jupyter) is required to attach RSIBox GPU kernels directly to local .ipynb notebooks.',
-        ...actions,
+        'Install Jupyter Extension',
+        ...(box?.state === 'running' ? ['Start & Copy URL'] : []),
       );
       if (choice === 'Install Jupyter Extension') {
-        await this.host.executeCommand('workbench.extensions.installExtension', JUPYTER_EXTENSION_ID);
-        const registered = await this.registerIfAvailable();
-        if (registered) {
-          void this.host.showInformationMessage(
-            'Jupyter extension installed! Open any .ipynb notebook and select "RSIBox GPU Sandboxes" in the Kernel Picker.',
-          );
+        await vs.commands.executeCommand('workbench.extensions.installExtension', JUPYTER_EXTENSION_ID);
+        if (await this.registerIfAvailable()) {
+          void vs.window.showInformationMessage('Jupyter extension installed! Open any .ipynb notebook and select "RSIBox GPU Sandboxes" in the Kernel Picker.');
         }
       } else if (choice === 'Start & Copy URL' && box) {
-        await this.warmAndNotifyBox(box);
+        await this.warmBox(box);
       }
       return;
     }
-
     await this.registerIfAvailable();
-
+    const hasNotebook = vs.window.activeNotebookEditor !== undefined;
     if (box) {
       if (box.state !== 'running') {
-        void this.host.showWarningMessage(
-          `Box "${box.name || box.id.slice(0, 12)}" is ${box.state}; Jupyter kernels require a running Box.`,
-        );
-        return;
-      }
-      const openPicker = this.host.hasActiveNotebookEditor();
-      const ready = await this.warmAndNotifyBox(box, openPicker);
-      if (ready && openPicker) {
-        await this.host.executeCommand('notebook.selectKernel');
+        void vs.window.showWarningMessage(`Box "${box.name || box.id.slice(0, 12)}" is ${box.state}; Jupyter kernels require a running Box.`);
+      } else if ((await this.warmBox(box, hasNotebook)) && hasNotebook) {
+        await vs.commands.executeCommand('notebook.selectKernel');
       }
       return;
     }
-
-    if (this.host.hasActiveNotebookEditor()) {
-      await this.host.executeCommand('notebook.selectKernel');
-      return;
-    }
-
-    const choice = await this.host.showInformationMessage(
+    if (hasNotebook || (await vs.window.showInformationMessage(
       'Open any local .ipynb notebook and click "Select Kernel" → "RSIBox GPU Sandboxes" to attach directly to a GPU kernel.',
       'Open Notebook Kernel Picker',
-    );
-    if (choice === 'Open Notebook Kernel Picker') {
-      await this.host.executeCommand('notebook.selectKernel');
+    )) === 'Open Notebook Kernel Picker') {
+      await vs.commands.executeCommand('notebook.selectKernel');
     }
   }
 
   dispose(): void {
-    this.connectionCache.clear();
+    this.cache.clear();
     this.collection?.dispose();
     this.collection = undefined;
     this.changeEmitter.dispose();
   }
 
-  private getValidCacheEntry(boxId: string): CachedConnection | undefined {
-    const entry = this.connectionCache.get(boxId);
-    if (!entry) {
-      return undefined;
-    }
-    if (this.now() - entry.cachedAtMs > this.cacheTtlMs) {
-      this.connectionCache.delete(boxId);
-      return undefined;
-    }
-    return entry;
+  private defaultWorkspace(): string { return this.opts.getDefaultWorkspace?.().trim() || '/root/workspace'; }
+
+  private cacheServer(info: JupyterConnectionInfo, id: string, label: string): JupyterServer {
+    const server: JupyterServer = {
+      id,
+      label,
+      connectionInformation: { baseUrl: this.opts.vscode.Uri.parse(info.url), token: info.token, headers: { Authorization: `token ${info.token}` } },
+    };
+    this.cache.set(id, { server, info });
+    return server;
   }
 
-  private async startJupyterWithProgress(
-    title: string,
-    boxId: string | undefined,
-    opts: JupyterStartOptions,
-    outerToken?: vscode.CancellationToken,
-  ): Promise<JupyterConnectionInfo> {
-    return this.host.withProgress(title, async (report, progressToken) => {
+  private startWithProgress(title: string, boxId: string | undefined, opts: JupyterStartOptions, outerToken?: vscode.CancellationToken): Promise<JupyterConnectionInfo> {
+    const { vscode: vs } = this.opts;
+    return Promise.resolve(vs.window.withProgress({ location: vs.ProgressLocation.Notification, title, cancellable: true }, async (progress, progressToken) => {
       const ac = new AbortController();
-      const disposables: vscode.Disposable[] = [linkCancellation(progressToken, ac)];
-      if (outerToken) {
-        disposables.push(linkCancellation(outerToken, ac));
-      }
-
+      const link = (t?: vscode.CancellationToken) => (t?.isCancellationRequested ? (ac.abort(), undefined) : t?.onCancellationRequested(() => ac.abort()));
+      const subs = [link(progressToken), link(outerToken)];
       try {
-        return await this.cli.startJupyter(boxId, opts, {
-          signal: ac.signal,
-          onLine: (line) => report(line),
-        });
+        return await this.opts.cli.startJupyter(boxId, opts, { signal: ac.signal, onLine: (message) => progress.report({ message }) });
       } catch (err) {
-        if (ac.signal.aborted || outerToken?.isCancellationRequested || progressToken.isCancellationRequested) {
-          throw this.host.createCancellationError();
-        }
+        if (ac.signal.aborted || outerToken?.isCancellationRequested || progressToken.isCancellationRequested) throw new vs.CancellationError();
         throw err;
       } finally {
-        for (const d of disposables) {
-          d.dispose();
-        }
+        subs.forEach((d) => d?.dispose());
       }
-    });
+    }));
   }
 
-  private async warmAndNotifyBox(box: RsiboxBox, nonBlockingNotify = false): Promise<boolean> {
-    const label = formatJupyterServerLabel(box);
+  private async warmBox(box: RsiboxBox, nonBlocking = false): Promise<boolean> {
+    const { vscode: vs } = this.opts;
+    const name = box.name || box.id.slice(0, 12);
     try {
-      const resolved = await this.resolveJupyterServer(
-        { id: box.id, label },
-        { isCancellationRequested: false, onCancellationRequested: () => ({ dispose: () => undefined }) },
-      );
-      const cached = this.getCachedConnection(resolved.id);
-      const urlWithToken = cached
-        ? `${cached.url}${cached.url.includes('?') ? '&' : '?'}token=${cached.token}`
-        : resolved.connectionInformation?.baseUrl.toString();
-
+      const resolved = await this.resolveJupyterServer({ id: box.id, label: formatJupyterServerLabel(box) }, NOOP_TOKEN);
+      const ci = resolved.connectionInformation;
+      const base = ci?.baseUrl.toString();
+      const url = base && ci?.token ? `${base}${base.includes('?') ? '&' : '?'}token=${ci.token}` : base;
       const notify = async () => {
-        const action = await this.host.showInformationMessage(
-          `Jupyter server ready on ${box.name || box.id.slice(0, 12)}. Select "RSIBox GPU Sandboxes" in any .ipynb Kernel Picker.`,
-          'Copy Tokenized URL',
-          'Open in Browser',
-        );
-        if (action === 'Copy Tokenized URL' && urlWithToken) {
-          await this.host.copyToClipboard(urlWithToken);
-          void this.host.showInformationMessage('Copied Jupyter URL to clipboard.');
-        } else if (action === 'Open in Browser' && urlWithToken) {
-          await this.host.openExternal(this.host.parseUri(urlWithToken));
+        const action = await vs.window.showInformationMessage(`Jupyter server ready on ${name}. Select "RSIBox GPU Sandboxes" in any .ipynb Kernel Picker.`, 'Copy Tokenized URL', 'Open in Browser');
+        if (action === 'Copy Tokenized URL' && url) {
+          await vs.env.clipboard.writeText(url);
+          void vs.window.showInformationMessage('Copied Jupyter URL to clipboard.');
+        } else if (action === 'Open in Browser' && url) {
+          await vs.env.openExternal(vs.Uri.parse(url));
         }
       };
-
-      if (nonBlockingNotify) {
-        void notify();
-      } else {
-        await notify();
-      }
+      if (nonBlocking) void notify(); else await notify();
       return true;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      void this.host.showErrorMessage(`Failed to start Jupyter on ${box.name || box.id.slice(0, 12)}: ${msg}`);
+      void vs.window.showErrorMessage(`Failed to start Jupyter on ${name}: ${err instanceof Error ? err.message : String(err)}`);
       return false;
     }
   }
-}
-
-export function createVscodeJupyterHost(vscodeApi: typeof vscode): JupyterHostAdapter {
-  return {
-    parseUri: (value: string) => vscodeApi.Uri.parse(value),
-    createEmitter: <T>() => new vscodeApi.EventEmitter<T>(),
-    createCancellationError: () => new vscodeApi.CancellationError(),
-    getJupyterExtension: () => vscodeApi.extensions.getExtension(JUPYTER_EXTENSION_ID),
-    hasActiveNotebookEditor: () => vscodeApi.window.activeNotebookEditor !== undefined,
-    executeCommand: <T = unknown>(command: string, ...args: unknown[]) =>
-      vscodeApi.commands.executeCommand<T>(command, ...args),
-    showQuickPick: <T extends vscode.QuickPickItem>(
-      items: readonly T[],
-      options: vscode.QuickPickOptions,
-    ) => vscodeApi.window.showQuickPick(items, options),
-    showInputBox: (options: vscode.InputBoxOptions) => vscodeApi.window.showInputBox(options),
-    showInformationMessage: <T extends string>(message: string, ...items: T[]) =>
-      vscodeApi.window.showInformationMessage(message, ...items),
-    showWarningMessage: <T extends string>(message: string, ...items: T[]) =>
-      vscodeApi.window.showWarningMessage(message, ...items),
-    showErrorMessage: <T extends string>(message: string, ...items: T[]) =>
-      vscodeApi.window.showErrorMessage(message, ...items),
-    withProgress: <T>(
-      title: string,
-      task: (report: (message: string) => void, token: vscode.CancellationToken) => Thenable<T>,
-    ) =>
-      vscodeApi.window.withProgress(
-        {
-          location: vscodeApi.ProgressLocation.Notification,
-          title,
-          cancellable: true,
-        },
-        (progress, token) => task((message) => progress.report({ message }), token),
-      ),
-    copyToClipboard: (text: string) => vscodeApi.env.clipboard.writeText(text),
-    openExternal: (uri: vscode.Uri) => vscodeApi.env.openExternal(uri),
-  };
 }

@@ -15,6 +15,7 @@ import {
   parseJupyterConnectionInfo,
   parseProjectList,
   parseProjectOffers,
+  redactSecrets,
   type CliErrorKind,
   type CodeTunnelLink,
   type CreateBoxInput,
@@ -365,29 +366,26 @@ export class RsiboxCli {
     opts?: JupyterStartOptions,
     callbacks?: JupyterStartCallbacks,
   ): Promise<JupyterConnectionInfo> {
-    const args = buildJupyterArgs(boxId, opts);
-    let stderrLineBuf = '';
+    let buf = '';
+    const flush = (line: string) => {
+      const clean = line.trim();
+      if (!clean) {
+        return;
+      }
+      const safe = redactSecrets(clean);
+      this.log(safe);
+      callbacks?.onLine?.(safe);
+    };
 
-    const { stdout, stderr } = await this.spawnStreaming(args, {
+    const { stdout, stderr } = await this.spawnStreaming(buildJupyterArgs(boxId, opts), {
       signal: callbacks?.signal,
       onStderr: (chunk) => {
-        stderrLineBuf += chunk;
-        const lines = stderrLineBuf.split(/\r?\n/);
-        stderrLineBuf = lines.pop() ?? '';
-        for (const line of lines) {
-          const clean = line.trim();
-          if (clean) {
-            this.log(clean);
-            callbacks?.onLine?.(clean);
-          }
-        }
+        const lines = (buf + chunk).split(/\r?\n/);
+        buf = lines.pop() ?? '';
+        lines.forEach(flush);
       },
     });
-
-    if (stderrLineBuf.trim()) {
-      this.log(stderrLineBuf.trim());
-      callbacks?.onLine?.(stderrLineBuf.trim());
-    }
+    flush(buf);
 
     try {
       const info = parseJupyterConnectionInfo(stdout);
@@ -398,8 +396,8 @@ export class RsiboxCli {
     } catch (err) {
       throw new RsiboxCliError(
         'CLI_ERROR',
-        err instanceof Error ? err.message : String(err),
-        { stdout, stderr },
+        redactSecrets(err instanceof Error ? err.message : String(err)),
+        { stdout: redactSecrets(stdout), stderr: redactSecrets(stderr) },
       );
     }
   }

@@ -34,10 +34,7 @@ export interface RsiboxAccelerator {
   count: number;
 }
 
-export interface RsiboxTunnel {
-  host?: string;
-  port?: number;
-}
+export interface RsiboxTunnel { host?: string; port?: number; }
 
 export interface RsiboxBox {
   id: string;
@@ -99,17 +96,9 @@ export interface CreateBoxInput {
   network?: 'gateway' | 'none';
 }
 
-export interface JupyterStartOptions {
-  accelerator?: string;
-  acceleratorCount?: number;
-  cores?: number;
-  memoryGiB?: number;
+export interface JupyterStartOptions extends Omit<CreateBoxInput, 'network'> {
   memory?: string;
-  diskGiB?: number;
   disk?: string;
-  life?: string;
-  name?: string;
-  region?: string;
   port?: number;
   workspace?: string;
   noBrowser?: boolean;
@@ -141,6 +130,9 @@ export interface TtlInfo {
 
 const ACTIVE_STATES = new Set(['running', 'creating', 'scheduled', 'queued', 'requested', 'powering_off']);
 const TERMINAL_STATES = new Set(['terminated', 'failed', 'stopped', 'powered_off', 'terminating']);
+
+const trimStr = (v: unknown): string | undefined =>
+  typeof v === 'string' && v.trim() ? v.trim() : undefined;
 
 export function isActiveBoxState(state: string): boolean {
   return ACTIVE_STATES.has(state);
@@ -254,32 +246,16 @@ export function parseBoxList(raw: string): RsiboxBox[] {
     const vcpusRaw = cpu.vcpus;
     const vcpus = typeof vcpusRaw === 'number' || typeof vcpusRaw === 'string' ? vcpusRaw : null;
 
-    const regionRaw = typeof rec.region === 'string' && rec.region.trim()
-      ? rec.region.trim()
-      : typeof spec.region === 'string' && spec.region.trim()
-        ? spec.region.trim()
-        : undefined;
-
+    const region = trimStr(rec.region) ?? trimStr(spec.region);
     const tunnelsRaw = rec.tunnels ?? spec.tunnels;
-    let tunnels: RsiboxTunnel[] | undefined;
-    if (Array.isArray(tunnelsRaw)) {
-      const parsedTunnels: RsiboxTunnel[] = [];
-      for (const entry of tunnelsRaw) {
-        if (!entry || typeof entry !== 'object') {
-          continue;
-        }
-        const t = entry as Record<string, unknown>;
-        const host = typeof t.host === 'string' && t.host.trim() ? t.host.trim() : undefined;
-        const port = typeof t.port === 'number' && Number.isFinite(t.port) ? t.port : undefined;
-        if (host !== undefined || port !== undefined) {
-          parsedTunnels.push({
-            ...(host !== undefined ? { host } : {}),
-            ...(port !== undefined ? { port } : {}),
-          });
-        }
-      }
-      tunnels = parsedTunnels;
-    }
+    const tunnels = Array.isArray(tunnelsRaw)
+      ? tunnelsRaw.flatMap((e): RsiboxTunnel[] => {
+          if (!e || typeof e !== 'object') return [];
+          const t = e as Record<string, unknown>;
+          const host = trimStr(t.host), port = typeof t.port === 'number' && Number.isFinite(t.port) ? t.port : undefined;
+          return host !== undefined || port !== undefined ? [{ ...(host ? { host } : {}), ...(port !== undefined ? { port } : {}) }] : [];
+        })
+      : undefined;
 
     boxes.push({
       id,
@@ -288,8 +264,8 @@ export function parseBoxList(raw: string): RsiboxBox[] {
       stateReason: typeof rec.state_reason === 'string' ? rec.state_reason : null,
       stateReasonCode: typeof rec.state_reason_code === 'string' ? rec.state_reason_code : null,
       projectId: typeof rec.project_id === 'string' ? rec.project_id : '',
-      ...(regionRaw !== undefined ? { region: regionRaw } : {}),
-      ...(tunnels !== undefined ? { tunnels } : {}),
+      ...(region ? { region } : {}),
+      ...(tunnels ? { tunnels } : {}),
       network: typeof rec.network === 'string'
         ? rec.network
         : typeof spec.network === 'string'
@@ -518,7 +494,14 @@ export function formatAccelerator(acc: RsiboxAccelerator | null | undefined): st
 }
 
 export function hasBoxTunnelPort(box: RsiboxBox, port: number): boolean {
-  return Array.isArray(box.tunnels) && box.tunnels.some((t) => t.port === port);
+  return Boolean(box.tunnels?.some((t) => t.port === port));
+}
+
+export function redactSecrets(text: string): string {
+  return text
+    .replace(/([?&]token=)[^&\s"']+/gi, '$1<redacted>')
+    .replace(/("token"\s*:\s*")[^"]+(")/gi, '$1<redacted>$2')
+    .replace(/(Authorization:\s*(?:token|Bearer)\s+)\S+/gi, '$1<redacted>');
 }
 
 export function isBoxCodeCompatible(box: RsiboxBox): { ok: boolean; reason?: string } {
@@ -537,165 +520,72 @@ export function isBoxCodeCompatible(box: RsiboxBox): { ok: boolean; reason?: str
   return { ok: true };
 }
 
+const posNum = (n?: number): number | null => (n !== undefined && Number.isFinite(n) && n > 0 ? n : null);
+
 function formatGiBFlag(gib: number): string {
   return Number.isInteger(gib) ? `${gib}GiB` : `${Math.round(gib * 1024)}MiB`;
 }
 
+function appendBoxFlags(args: string[], o: CreateBoxInput & { memory?: string; disk?: string }): void {
+  const push = (flag: string, val?: string) => { if (val?.trim()) args.push(flag, val.trim()); };
+  push('--name', o.name);
+  if (posNum(o.cores)) args.push('--cores', String(Math.floor(o.cores!)));
+  push('--memory', o.memory?.trim() || (posNum(o.memoryGiB) ? formatGiBFlag(o.memoryGiB!) : undefined));
+  push('--disk', o.disk?.trim() || (posNum(o.diskGiB) ? formatGiBFlag(o.diskGiB!) : undefined));
+  if (o.accelerator?.trim()) {
+    const acc = o.accelerator.trim(), count = Math.floor(posNum(o.acceleratorCount) ?? 1);
+    args.push('--accelerator', count > 1 && !acc.includes(':') ? `${acc}:${count}` : acc);
+  }
+  push('--life', o.life);
+  push('--region', o.region);
+}
+
 export function buildCreateBoxArgs(input: CreateBoxInput): string[] {
-  const args: string[] = ['box', 'create'];
-  if (input.name && input.name.trim()) {
-    args.push('--name', input.name.trim());
-  }
-  if (input.cores !== undefined && Number.isFinite(input.cores) && input.cores > 0) {
-    args.push('--cores', String(Math.floor(input.cores)));
-  }
-  if (input.memoryGiB !== undefined && Number.isFinite(input.memoryGiB) && input.memoryGiB > 0) {
-    args.push('--memory', formatGiBFlag(input.memoryGiB));
-  }
-  if (input.diskGiB !== undefined && Number.isFinite(input.diskGiB) && input.diskGiB > 0) {
-    args.push('--disk', formatGiBFlag(input.diskGiB));
-  }
-  if (input.accelerator && input.accelerator.trim()) {
-    const count = input.acceleratorCount && input.acceleratorCount > 1 ? Math.floor(input.acceleratorCount) : 1;
-    const spec = count > 1 ? `${input.accelerator.trim()}:${count}` : input.accelerator.trim();
-    args.push('--accelerator', spec);
-  }
-  if (input.life && input.life.trim()) {
-    args.push('--life', input.life.trim());
-  }
-  if (input.region && input.region.trim()) {
-    args.push('--region', input.region.trim());
-  }
-  if (input.network) {
-    args.push('--network', input.network);
-  }
+  const args = ['box', 'create'];
+  appendBoxFlags(args, input);
+  if (input.network) args.push('--network', input.network);
   return args;
 }
 
 export function buildJupyterArgs(boxId?: string, opts?: JupyterStartOptions): string[] {
-  const args: string[] = ['jupyter'];
-  if (boxId && boxId.trim()) {
-    args.push(boxId.trim());
-  }
-  args.push('--json');
-  if (opts?.noBrowser !== false) {
-    args.push('--no-browser');
-  }
-  if (opts?.accelerator && opts.accelerator.trim()) {
-    const acc = opts.accelerator.trim();
-    const count = opts.acceleratorCount && opts.acceleratorCount > 1 ? Math.floor(opts.acceleratorCount) : 1;
-    const spec = count > 1 && !acc.includes(':') ? `${acc}:${count}` : acc;
-    args.push('--accelerator', spec);
-  }
-  if (opts?.cores !== undefined && Number.isFinite(opts.cores) && opts.cores > 0) {
-    args.push('--cores', String(Math.floor(opts.cores)));
-  }
-  if (opts?.memory && opts.memory.trim()) {
-    args.push('--memory', opts.memory.trim());
-  } else if (opts?.memoryGiB !== undefined && Number.isFinite(opts.memoryGiB) && opts.memoryGiB > 0) {
-    args.push('--memory', formatGiBFlag(opts.memoryGiB));
-  }
-  if (opts?.disk && opts.disk.trim()) {
-    args.push('--disk', opts.disk.trim());
-  } else if (opts?.diskGiB !== undefined && Number.isFinite(opts.diskGiB) && opts.diskGiB > 0) {
-    args.push('--disk', formatGiBFlag(opts.diskGiB));
-  }
-  if (opts?.life && opts.life.trim()) {
-    args.push('--life', opts.life.trim());
-  }
-  if (opts?.name && opts.name.trim()) {
-    args.push('--name', opts.name.trim());
-  }
-  if (opts?.region && opts.region.trim()) {
-    args.push('--region', opts.region.trim());
-  }
-  if (opts?.port !== undefined && Number.isFinite(opts.port) && opts.port > 0) {
-    args.push('--port', String(Math.floor(opts.port)));
-  }
-  if (opts?.workspace && opts.workspace.trim()) {
-    args.push('--workspace', opts.workspace.trim());
+  const args = ['jupyter', ...(boxId?.trim() ? [boxId.trim()] : []), '--json'];
+  if (opts?.noBrowser !== false) args.push('--no-browser');
+  if (opts) {
+    appendBoxFlags(args, opts);
+    if (posNum(opts.port)) args.push('--port', String(Math.floor(opts.port!)));
+    if (opts.workspace?.trim()) args.push('--workspace', opts.workspace.trim());
   }
   return args;
 }
 
 export function parseJupyterConnectionInfo(raw: string): JupyterConnectionInfo {
   const trimmed = raw.trim();
-  if (!trimmed) {
-    throw new Error('rsibox jupyter returned empty output.');
-  }
-
+  if (!trimmed) throw new Error('rsibox jupyter returned empty output.');
   let parsed: unknown;
   try {
-    parsed = JSON.parse(trimmed);
+    const start = trimmed.startsWith('{') ? 0 : trimmed.indexOf('{'), end = trimmed.lastIndexOf('}');
+    parsed = JSON.parse(start >= 0 && end > start ? trimmed.slice(start, end + 1) : trimmed);
   } catch {
-    // Fallback if non-JSON lines preceded the JSON object on stdout
-    const start = trimmed.indexOf('{');
-    const end = trimmed.lastIndexOf('}');
-    if (start === -1 || end <= start) {
-      throw new Error(`rsibox jupyter returned invalid JSON: ${trimmed.slice(0, 200)}`);
-    }
-    try {
-      parsed = JSON.parse(trimmed.slice(start, end + 1));
-    } catch (err) {
-      throw new Error(
-        `rsibox jupyter returned invalid JSON: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
+    throw new Error('rsibox jupyter returned invalid JSON.');
   }
-
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error('rsibox jupyter JSON payload must be an object.');
   }
-
   const rec = parsed as Record<string, unknown>;
-  const boxId = typeof rec.box_id === 'string' ? rec.box_id.trim() : '';
-  const url = typeof rec.url === 'string' ? rec.url.trim() : '';
-  const token = typeof rec.token === 'string' ? rec.token.trim() : '';
-
-  if (!boxId) {
-    throw new Error('rsibox jupyter JSON response is missing "box_id".');
-  }
-  if (!url || !/^https?:\/\//i.test(url)) {
-    throw new Error(`rsibox jupyter JSON response has invalid "url": ${url || '(empty)'}`);
-  }
-  if (!token) {
-    throw new Error('rsibox jupyter JSON response is missing "token".');
-  }
-
+  const boxId = trimStr(rec.box_id), url = trimStr(rec.url), token = trimStr(rec.token);
+  if (!boxId) throw new Error('rsibox jupyter JSON response is missing "box_id".');
+  if (!url || !/^https?:\/\//i.test(url)) throw new Error(`rsibox jupyter JSON response has invalid "url": ${url || '(empty)'}`);
+  if (!token) throw new Error('rsibox jupyter JSON response is missing "token".');
   let derivedHost = '';
-  try {
-    derivedHost = new URL(url).host;
-  } catch {
-    derivedHost = '';
-  }
-
-  const wsUrl = typeof rec.ws_url === 'string' && rec.ws_url.trim()
-    ? rec.ws_url.trim()
-    : url.replace(/^http/i, 'ws');
-  const tunnelHost = typeof rec.tunnel_host === 'string' && rec.tunnel_host.trim()
-    ? rec.tunnel_host.trim()
-    : derivedHost;
-  const port = typeof rec.port === 'number' && Number.isFinite(rec.port) && rec.port > 0
-    ? Math.floor(rec.port)
-    : 8888;
-  const region = typeof rec.region === 'string' && rec.region.trim()
-    ? rec.region.trim()
-    : undefined;
-  const workspace = typeof rec.workspace === 'string' && rec.workspace.trim()
-    ? rec.workspace.trim()
-    : '/root/workspace';
-  const created = Boolean(rec.created);
-
+  try { derivedHost = new URL(url).host; } catch { /* ignore */ }
+  const region = trimStr(rec.region);
   return {
-    boxId,
-    url,
-    wsUrl,
-    token,
-    tunnelHost,
-    port,
-    ...(region !== undefined ? { region } : {}),
-    workspace,
-    created,
+    boxId, url, token, created: Boolean(rec.created),
+    wsUrl: trimStr(rec.ws_url) ?? url.replace(/^http/i, 'ws'),
+    tunnelHost: trimStr(rec.tunnel_host) ?? derivedHost,
+    port: typeof rec.port === 'number' && posNum(rec.port) ? Math.floor(rec.port) : 8888,
+    workspace: trimStr(rec.workspace) ?? '/root/workspace',
+    ...(region ? { region } : {}),
   };
 }
 
