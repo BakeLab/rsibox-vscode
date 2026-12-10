@@ -4,6 +4,7 @@ import {
   buildCreateBoxArgs,
   buildDownloadArgs,
   buildExecArgs,
+  buildJupyterArgs,
   buildPackageSetArgs,
   buildUploadArgs,
   classifyCliError,
@@ -11,18 +12,23 @@ import {
   parseBoxList,
   parseCodeEditorUrl,
   parseDeviceAuthPrompt,
+  parseJupyterConnectionInfo,
   parseProjectList,
   parseProjectOffers,
   type CliErrorKind,
   type CodeTunnelLink,
   type CreateBoxInput,
   type DeviceAuthPrompt,
+  type JupyterConnectionInfo,
+  type JupyterStartOptions,
   type PackageSetName,
   type RsiboxBox,
   type RsiboxLifecycleEventsResult,
   type RsiboxProject,
   type RsiboxProjectOffers,
 } from './parsers';
+
+export type { JupyterConnectionInfo, JupyterStartOptions };
 
 export class RsiboxCliError extends Error {
   readonly kind: CliErrorKind;
@@ -53,6 +59,11 @@ export interface StreamCallbacks {
 export interface CodeTunnelCallbacks {
   onLine?: (line: string) => void;
   onDeviceAuth?: (prompt: DeviceAuthPrompt) => void;
+  signal?: AbortSignal;
+}
+
+export interface JupyterStartCallbacks {
+  onLine?: (line: string) => void;
   signal?: AbortSignal;
 }
 
@@ -347,6 +358,50 @@ export class RsiboxCli {
       );
     }
     return link;
+  }
+
+  async startJupyter(
+    boxId?: string,
+    opts?: JupyterStartOptions,
+    callbacks?: JupyterStartCallbacks,
+  ): Promise<JupyterConnectionInfo> {
+    const args = buildJupyterArgs(boxId, opts);
+    let stderrLineBuf = '';
+
+    const { stdout, stderr } = await this.spawnStreaming(args, {
+      signal: callbacks?.signal,
+      onStderr: (chunk) => {
+        stderrLineBuf += chunk;
+        const lines = stderrLineBuf.split(/\r?\n/);
+        stderrLineBuf = lines.pop() ?? '';
+        for (const line of lines) {
+          const clean = line.trim();
+          if (clean) {
+            this.log(clean);
+            callbacks?.onLine?.(clean);
+          }
+        }
+      },
+    });
+
+    if (stderrLineBuf.trim()) {
+      this.log(stderrLineBuf.trim());
+      callbacks?.onLine?.(stderrLineBuf.trim());
+    }
+
+    try {
+      const info = parseJupyterConnectionInfo(stdout);
+      this.log(
+        `Jupyter server ready: box=${info.boxId} url=${info.url} port=${info.port}${info.region ? ` region=${info.region}` : ''}`,
+      );
+      return info;
+    } catch (err) {
+      throw new RsiboxCliError(
+        'CLI_ERROR',
+        err instanceof Error ? err.message : String(err),
+        { stdout, stderr },
+      );
+    }
   }
 
   async installPackageSet(

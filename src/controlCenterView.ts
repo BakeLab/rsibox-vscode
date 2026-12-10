@@ -35,6 +35,7 @@ export type WebviewToExtensionMessage =
   | { type: 'createBox'; payload: CreateBoxInput }
   | { type: 'openDesktop'; boxId: string }
   | { type: 'openWeb'; boxId: string }
+  | { type: 'connectJupyter'; boxId: string }
   | { type: 'moreActions'; boxId: string };
 
 export interface ControlCenterCallbacks {
@@ -600,6 +601,28 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
     background: var(--vscode-badge-background);
     color: var(--vscode-badge-foreground);
   }
+  .region-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 5px;
+    border-radius: 3px;
+    font-size: 10.5px;
+    font-weight: 500;
+    border: 1px solid var(--border);
+    color: var(--vscode-foreground);
+    background: var(--vscode-sideBar-background);
+  }
+  .jupyter-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 5px;
+    border-radius: 3px;
+    font-size: 10.5px;
+    font-weight: 500;
+    color: var(--blue);
+    border: 1px solid color-mix(in srgb, var(--blue) 40%, transparent);
+    background: color-mix(in srgb, var(--blue) 12%, transparent);
+  }
   .spec-sep {
     opacity: 0.45;
   }
@@ -637,14 +660,17 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
   .box-actions {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 5px;
   }
   .box-actions .btn-primary {
-    flex: 1;
+    flex: 1 1 auto;
     padding: 5px 8px;
+    white-space: nowrap;
   }
   .box-actions .btn-secondary {
     padding: 5px 8px;
+    white-space: nowrap;
   }
   .box-actions .btn-more {
     width: 28px;
@@ -1173,6 +1199,8 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
       const ttl = computeTtl(box, now);
       const compat = isCodeCompatible(box);
       const isConnecting = appState.connectingBoxId === box.id;
+      const isRunning = box.state === 'running';
+      const hasJupyterTunnel = Array.isArray(box.tunnels) && box.tunnels.some((t) => t.port === 8888);
 
       const ttlHtml = !TERMINAL_STATES.has(box.state)
         ? '<div class="ttl-block" data-ttl-box="' + esc(box.id) + '">' +
@@ -1199,6 +1227,8 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
           '</div>' +
           '<div class="box-specs">' +
             (accLabel ? '<span class="gpu-badge">' + esc(accLabel) + '</span>' : '') +
+            (box.region ? '<span class="region-badge" title="Region">[' + esc(box.region) + ']</span>' : '') +
+            (hasJupyterTunnel ? '<span class="jupyter-badge" title="Jupyter ingress active on port 8888">Jupyter :8888</span>' : '') +
             '<span>' + esc(specs.join(' · ')) + '</span>' +
           '</div>' +
           ttlHtml +
@@ -1206,6 +1236,7 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
             '<button class="btn-primary" data-desktop="' + esc(box.id) + '" ' + (!compat.ok || isConnecting ? 'disabled' : '') + ' title="' + esc(compat.ok ? 'Connect via Remote Tunnels in Desktop VS Code' : compat.reason) + '">' +
               (isConnecting ? 'Connecting…' : 'Desktop VS Code') +
             '</button>' +
+            '<button class="btn-secondary" data-jupyter="' + esc(box.id) + '" ' + (!isRunning || isConnecting ? 'disabled' : '') + ' title="' + esc(isRunning ? 'Attach Jupyter Kernel (.ipynb) — zero web redirect' : 'Box must be running to attach Jupyter') + '">Jupyter</button>' +
             '<button class="btn-secondary" data-web="' + esc(box.id) + '" ' + (!compat.ok || isConnecting ? 'disabled' : '') + ' title="' + esc(compat.ok ? 'Open in vscode.dev in browser' : compat.reason) + '">Web</button>' +
             '<button class="btn-secondary btn-more" data-more="' + esc(box.id) + '" title="More actions">···</button>' +
           '</div>' +
@@ -1226,6 +1257,9 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
     });
     mainBody.querySelectorAll('[data-desktop]').forEach((btn) => {
       btn.addEventListener('click', () => vscode.postMessage({ type: 'openDesktop', boxId: btn.dataset.desktop }));
+    });
+    mainBody.querySelectorAll('[data-jupyter]').forEach((btn) => {
+      btn.addEventListener('click', () => vscode.postMessage({ type: 'connectJupyter', boxId: btn.dataset.jupyter }));
     });
     mainBody.querySelectorAll('[data-web]').forEach((btn) => {
       btn.addEventListener('click', () => vscode.postMessage({ type: 'openWeb', boxId: btn.dataset.web }));

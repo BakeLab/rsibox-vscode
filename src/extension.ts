@@ -17,6 +17,11 @@ import {
   type PackageSetName,
   type RsiboxBox,
 } from './parsers';
+import {
+  createVscodeJupyterHost,
+  JUPYTER_EXTENSION_ID,
+  RsiboxJupyterServerProvider,
+} from './jupyterServerProvider';
 import { RsiboxStatusBar } from './statusBar';
 
 const REMOTE_TUNNELS_EXTENSION_IDS = [
@@ -31,6 +36,16 @@ export function activate(context: vscode.ExtensionContext): void {
   const getConfig = () => vscode.workspace.getConfiguration('rsibox');
   const cli = new RsiboxCli(() => getConfig().get<string>('cliPath', 'rsibox'), log);
   const statusBar = new RsiboxStatusBar();
+  const jupyterProvider = new RsiboxJupyterServerProvider({
+    cli,
+    host: createVscodeJupyterHost(vscode),
+    log,
+    getOffers: () => state.offers,
+    getDefaultWorkspace: () => getConfig().get<string>('defaultWorkspacePath', '/root/workspace'),
+    onBoxesChanged: () => {
+      void refreshAll({ silent: true });
+    },
+  });
 
   let state: ControlCenterState = {
     status: 'loading',
@@ -118,6 +133,11 @@ export function activate(context: vscode.ExtensionContext): void {
           refreshing: false,
           lastUpdatedMs: Date.now(),
         });
+        if (options?.silent) {
+          jupyterProvider.notifyServersChanged();
+        } else {
+          jupyterProvider.invalidateAll();
+        }
         startPollingIfNeeded();
       } catch (err) {
         if (err instanceof RsiboxCliError) {
@@ -187,9 +207,10 @@ export function activate(context: vscode.ExtensionContext): void {
     const picked = await vscode.window.showQuickPick(
       candidates.map((box) => {
         const gpu = formatAccelerator(box.accelerator);
+        const region = box.region ? `[${box.region}]` : null;
         return {
           label: box.name || box.id.slice(0, 12),
-          description: `${box.state}${gpu ? ` · ${gpu}` : ''}`,
+          description: [box.state, region, gpu].filter(Boolean).join(' · '),
           detail: box.id,
           box,
         };
@@ -241,6 +262,7 @@ export function activate(context: vscode.ExtensionContext): void {
     } catch (err) {
       void vscode.window.showErrorMessage(err instanceof Error ? err.message : String(err));
     }
+    jupyterProvider.invalidateAll();
     await refreshAll();
   };
 
@@ -269,6 +291,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }
     try {
       await cli.useProject(picked.slug);
+      jupyterProvider.invalidateAll();
       updateState({ currentProject: picked.slug });
       await refreshAll();
     } catch (err) {
@@ -636,11 +659,24 @@ export function activate(context: vscode.ExtensionContext): void {
         },
         () => cli.stopBox(box.id),
       );
+      jupyterProvider.invalidateBox(box.id);
       void vscode.window.showInformationMessage(result || `Stopped ${box.id}`);
       await refreshAll();
     } catch (err) {
       void vscode.window.showErrorMessage(`Stop failed: ${err instanceof Error ? err.message : String(err)}`);
     }
+  };
+
+  const handleConnectJupyter = async (boxId?: string): Promise<void> => {
+    let box: RsiboxBox | undefined;
+    if (boxId) {
+      box = state.boxes.find((b) => b.id === boxId);
+      if (!box) {
+        await refreshAll({ silent: true });
+        box = state.boxes.find((b) => b.id === boxId);
+      }
+    }
+    await jupyterProvider.connectJupyter(box);
   };
 
   const handleMoreActions = async (boxId: string): Promise<void> => {
@@ -651,6 +687,13 @@ export function activate(context: vscode.ExtensionContext): void {
     const active = isActiveBoxState(box.state);
     const items: Array<vscode.QuickPickItem & { action: string }> = [];
 
+    if (box.state === 'running') {
+      items.push({
+        label: '$(notebook) Attach Jupyter Kernel',
+        description: 'Connect local .ipynb via rsibox jupyter',
+        action: 'jupyter',
+      });
+    }
     if (active) {
       items.push(
         { label: '$(terminal) Run Command (box exec)', description: 'Stream output to RSIBox channel', action: 'exec' },
@@ -676,6 +719,9 @@ export function activate(context: vscode.ExtensionContext): void {
     }
 
     switch (picked.action) {
+      case 'jupyter':
+        await handleConnectJupyter(box.id);
+        break;
       case 'exec':
         await handleExecCommand(box);
         break;
@@ -740,6 +786,9 @@ export function activate(context: vscode.ExtensionContext): void {
       case 'openWeb':
         void connectBox(msg.boxId, 'web');
         break;
+      case 'connectJupyter':
+        void handleConnectJupyter(msg.boxId);
+        break;
       case 'moreActions':
         void handleMoreActions(msg.boxId);
         break;
@@ -758,15 +807,33 @@ export function activate(context: vscode.ExtensionContext): void {
     },
   });
 
+  const maybeRegisterJupyter = () => {
+    if (
+      !jupyterProvider.isRegistered &&
+      (vscode.workspace.notebookDocuments.length > 0 ||
+        vscode.extensions.getExtension(JUPYTER_EXTENSION_ID)?.isActive)
+    ) {
+      void jupyterProvider.registerIfAvailable();
+    }
+  };
+
   context.subscriptions.push(
     output,
     statusBar,
+    jupyterProvider,
     vscode.window.registerWebviewViewProvider(RsiboxControlCenterProvider.viewType, provider, {
       webviewOptions: { retainContextWhenHidden: true },
+    }),
+    vscode.workspace.onDidOpenNotebookDocument(() => {
+      void jupyterProvider.registerIfAvailable();
+    }),
+    vscode.extensions.onDidChange(() => {
+      maybeRegisterJupyter();
     }),
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration('rsibox.cliPath')) {
         cli.resetBinaryCache();
+        jupyterProvider.invalidateAll();
         void refreshAll();
       } else if (e.affectsConfiguration('rsibox.refreshIntervalSeconds')) {
         startPollingIfNeeded();
@@ -788,6 +855,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
     vscode.commands.registerCommand('rsibox.openDesktop', (boxId?: string) => connectBox(boxId, 'desktop')),
     vscode.commands.registerCommand('rsibox.openWeb', (boxId?: string) => connectBox(boxId, 'web')),
+    vscode.commands.registerCommand('rsibox.connectJupyter', (boxId?: string) => handleConnectJupyter(boxId)),
     vscode.commands.registerCommand('rsibox.stopBox', (boxId?: string) => handleStopBox(boxId)),
     vscode.commands.registerCommand('rsibox.installPackageSet', (boxId?: string) => handleInstallPackageSet(boxId)),
     vscode.commands.registerCommand('rsibox.uploadFile', (boxId?: string) => handleUploadFile(boxId)),
@@ -795,6 +863,9 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('rsibox.showOutput', () => output.show(true)),
     { dispose: stopPolling },
   );
+
+  // Register JupyterServerCollection immediately if a notebook is already open or ms-toolsai.jupyter is active
+  maybeRegisterJupyter();
 
   // Initial background check so the status bar populates immediately
   void refreshAll({ silent: true });
