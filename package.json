@@ -1,8 +1,8 @@
 {
   "name": "rsibox-vscode",
   "displayName": "RSIBox",
-  "description": "Manage RSIBox cloud GPU & CPU sandboxes and connect directly in VS Code via Remote Tunnels.",
-  "version": "0.1.0",
+  "description": "Manage RSIBox cloud GPU & CPU sandboxes, attach local .ipynb notebooks directly to GPU Jupyter kernels, and connect via Remote Tunnels.",
+  "version": "0.2.0",
   "publisher": "rsibox",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -24,6 +24,9 @@
     "sandbox",
     "gpu",
     "cloud",
+    "jupyter",
+    "notebook",
+    "ipynb",
     "remote-tunnels",
     "vscode"
   ],
@@ -31,7 +34,8 @@
     "vscode": "^1.85.0"
   },
   "activationEvents": [
-    "onView:rsibox.controlCenter"
+    "onView:rsibox.controlCenter",
+    "onNotebook:jupyter-notebook"
   ],
   "main": "./dist/extension.js",
   "contributes": {
@@ -90,6 +94,12 @@
         "category": "RSIBox"
       },
       {
+        "command": "rsibox.connectJupyter",
+        "title": "Attach Jupyter Kernel",
+        "category": "RSIBox",
+        "icon": "$(notebook)"
+      },
+      {
         "command": "rsibox.stopBox",
         "title": "Stop Box",
         "category": "RSIBox"
@@ -139,6 +149,7 @@
     }
   },
   "scripts": {
+    "compile": "npm run typecheck && npm run build",
     "typecheck": "tsc --noEmit",
     "build": "node esbuild.mjs",
     "watch": "node esbuild.mjs --watch",
