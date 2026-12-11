@@ -3,6 +3,7 @@ import * as path from 'node:path';
 import {
   RsiboxAPIError,
   type CreateSandboxRequest,
+  type MeResponse,
   type ProjectListResponse,
   type ProjectOffersResponse,
   type SandboxLifecycleEventsResponse,
@@ -66,7 +67,7 @@ export interface RsiboxBox {
   projectId: string;
   region?: string;
   tunnels?: RsiboxTunnel[];
-  network: 'gateway' | 'none' | string;
+  network: string; // 'gateway' | 'none' today; kept open for forward compatibility
   allowedHosts: string[] | null;
   runtime: string;
   vcpus: number | string | null;
@@ -159,7 +160,9 @@ export interface TtlInfo {
 
 export type CreateSandboxPayload = CreateSandboxRequest & { region?: string };
 
-const ACTIVE_STATES = new Set([
+// Single source of truth for box-state classification; the Control Center webview
+// script receives these lists verbatim so its filtering matches the extension host.
+export const ACTIVE_BOX_STATES: readonly string[] = [
   'running',
   'starting',
   'creating',
@@ -167,9 +170,17 @@ const ACTIVE_STATES = new Set([
   'queued',
   'requested',
   'powering_off',
-]);
+];
+export const TERMINAL_BOX_STATES: readonly string[] = [
+  'terminated',
+  'failed',
+  'stopped',
+  'powered_off',
+  'terminating',
+];
+const ACTIVE_STATES = new Set(ACTIVE_BOX_STATES);
 const PENDING_STATES = new Set(['requested', 'queued', 'scheduled', 'creating', 'starting']);
-const TERMINAL_STATES = new Set(['terminated', 'failed', 'stopped', 'powered_off', 'terminating']);
+const TERMINAL_STATES = new Set(TERMINAL_BOX_STATES);
 
 const PROJECT_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,38}$/;
 const JUPYTER_TOKEN_RE = /^[0-9a-f]{64}$/;
@@ -187,6 +198,17 @@ const trimStr = (v: unknown): string | undefined =>
 const posNum = (n?: number): number | null =>
   n !== undefined && Number.isFinite(n) && n > 0 ? n : null;
 
+/** Positive integer after flooring (0.5 vCPUs must not become `vcpus: 0`). */
+const posInt = (n?: number): number | null => {
+  const v = posNum(n);
+  return v !== null && v >= 1 ? Math.floor(v) : null;
+};
+
+const gibToMb = (gib?: number): number | null => {
+  const v = posNum(gib);
+  return v !== null ? Math.round(v * 1024) : null;
+};
+
 export function isValidProjectSlug(slug: string): boolean {
   return PROJECT_SLUG_RE.test(slug);
 }
@@ -203,61 +225,79 @@ export function isTerminalBoxState(state: string): boolean {
   return TERMINAL_STATES.has(state);
 }
 
-export function mapProjectList(res: ProjectListResponse): RsiboxProject[] {
+/**
+ * API JSON as it may actually arrive. The SDK casts response bodies (`res.json() as T`)
+ * without runtime validation, so the mappers below — the normalisation boundary between
+ * the wire and the rest of the extension — treat every field as possibly missing or null.
+ */
+export type Wire<T> = T extends (infer U)[]
+  ? Wire<U>[] | null | undefined
+  : T extends object
+    ? { [K in keyof T]?: Wire<T[K]> | null } | null | undefined
+    : T | null | undefined;
+
+const finiteNum = (v: unknown): number | null =>
+  typeof v === 'number' && Number.isFinite(v) ? v : null;
+
+const strList = (v: unknown): string[] =>
+  Array.isArray(v) ? (v as unknown[]).filter((s): s is string => typeof s === 'string' && s !== '') : [];
+
+export function mapProjectList(res: Wire<ProjectListResponse>): RsiboxProject[] {
   const projects: RsiboxProject[] = [];
-  for (const item of res.items ?? []) {
+  for (const item of res?.items ?? []) {
     if (!item?.slug) {
       continue;
     }
     projects.push({
       id: item.id || item.slug,
       slug: item.slug,
-      name: item.name?.trim() ? item.name.trim() : item.slug,
-      createdAt: typeof item.created_at === 'number' ? item.created_at : 0,
+      name: trimStr(item.name) ?? item.slug,
+      createdAt: finiteNum(item.created_at) ?? 0,
     });
   }
   return projects;
 }
 
-export function mapProjectOffers(res: ProjectOffersResponse): RsiboxProjectOffers {
-  const optNumber = (v: unknown): number | null =>
-    typeof v === 'number' && Number.isFinite(v) ? v : null;
-
+export function mapProjectOffers(res: Wire<ProjectOffersResponse>): RsiboxProjectOffers {
+  const gpus = res?.gpus;
+  const limits = res?.limits;
+  const perGpu = gpus?.per_gpu_limits;
   return {
-    project: res.project ?? '',
+    project: res?.project ?? '',
     gpus: {
-      models: Array.isArray(res.gpus?.models) ? res.gpus.models.filter(Boolean) : [],
-      classes: Array.isArray(res.gpus?.classes) ? res.gpus.classes.filter(Boolean) : [],
-      offered: Array.isArray(res.gpus?.offered) ? res.gpus.offered.filter(Boolean) : [],
-      perGpuLimits: Array.isArray(res.gpus?.per_gpu_limits)
-        ? res.gpus.per_gpu_limits.map((e) => ({
-            vcpus: typeof e.vcpus === 'number' ? e.vcpus : 0,
-            memoryMb: typeof e.memory_mb === 'number' ? e.memory_mb : 0,
-            diskMb: typeof e.disk_mb === 'number' ? e.disk_mb : 0,
+      models: strList(gpus?.models),
+      classes: strList(gpus?.classes),
+      offered: strList(gpus?.offered),
+      perGpuLimits: Array.isArray(perGpu)
+        ? perGpu.map((e) => ({
+            vcpus: finiteNum(e?.vcpus) ?? 0,
+            memoryMb: finiteNum(e?.memory_mb) ?? 0,
+            diskMb: finiteNum(e?.disk_mb) ?? 0,
           }))
         : [],
     },
     limits: {
-      maxSandboxes: typeof res.limits?.max_sandboxes === 'number' ? res.limits.max_sandboxes : 0,
-      maxAccelerators: optNumber(res.limits?.max_accelerators),
-      maxVcpus: optNumber(res.limits?.max_vcpus),
-      maxMemoryMb: optNumber(res.limits?.max_memory_mb),
-      maxLifeSeconds: optNumber(res.limits?.max_life_seconds),
+      maxSandboxes: finiteNum(limits?.max_sandboxes) ?? 0,
+      maxAccelerators: finiteNum(limits?.max_accelerators),
+      maxVcpus: finiteNum(limits?.max_vcpus),
+      maxMemoryMb: finiteNum(limits?.max_memory_mb),
+      maxLifeSeconds: finiteNum(limits?.max_life_seconds),
     },
   };
 }
 
-export function mapSandbox(sbx: SandboxResponse): RsiboxBox {
+export function mapSandbox(sbx: NonNullable<Wire<SandboxResponse>>): RsiboxBox {
   const spec = sbx.spec;
   const cpu = spec?.cpu;
   const accRaw = spec?.accelerator;
 
   let accelerator: RsiboxAccelerator | null = null;
   if (accRaw && (accRaw.model || accRaw.class)) {
+    const count = finiteNum(accRaw.count);
     accelerator = {
       ...(accRaw.model ? { model: accRaw.model } : {}),
       ...(accRaw.class ? { class: accRaw.class } : {}),
-      count: typeof accRaw.count === 'number' && accRaw.count > 0 ? accRaw.count : 1,
+      count: count !== null && count > 0 ? count : 1,
     };
   }
 
@@ -269,13 +309,12 @@ export function mapSandbox(sbx: SandboxResponse): RsiboxBox {
   const region = trimStr(sbx.region);
   const tunnels = Array.isArray(sbx.tunnels)
     ? sbx.tunnels.flatMap((t): RsiboxTunnel[] => {
-        if (!t || typeof t !== 'object') {
+        if (!t) {
           return [];
         }
         const host = trimStr(t.host);
-        const port = typeof t.port === 'number' && Number.isFinite(t.port) ? t.port : undefined;
-        const tlsPort =
-          typeof t.tls_port === 'number' && Number.isFinite(t.tls_port) ? t.tls_port : undefined;
+        const port = finiteNum(t.port) ?? undefined;
+        const tlsPort = finiteNum(t.tls_port) ?? undefined;
         return host !== undefined || port !== undefined
           ? [
               {
@@ -289,7 +328,7 @@ export function mapSandbox(sbx: SandboxResponse): RsiboxBox {
     : undefined;
 
   return {
-    id: sbx.id,
+    id: sbx.id ?? '',
     name: sbx.name ?? '',
     state: sbx.state ?? 'unknown',
     stateReason: sbx.state_reason ?? null,
@@ -297,23 +336,23 @@ export function mapSandbox(sbx: SandboxResponse): RsiboxBox {
     projectId: sbx.project_id ?? '',
     ...(region ? { region } : {}),
     ...(tunnels ? { tunnels } : {}),
-    network: sbx.network ?? spec?.network ?? 'gateway',
+    network: sbx.network ?? spec?.network ?? 'unknown',
     allowedHosts,
-    runtime: spec?.runtime ?? 'sandbox-vm',
-    vcpus: typeof cpu?.vcpus === 'number' ? cpu.vcpus : null,
-    memoryMb: typeof cpu?.memory_mb === 'number' ? cpu.memory_mb : null,
-    diskMb: typeof spec?.disk_mb === 'number' ? spec.disk_mb : null,
+    runtime: spec?.runtime ?? 'unknown',
+    vcpus: finiteNum(cpu?.vcpus),
+    memoryMb: finiteNum(cpu?.memory_mb),
+    diskMb: finiteNum(spec?.disk_mb),
     accelerator,
-    life: spec?.life ? spec.life : null,
-    expiresMs: typeof spec?.expires_ms === 'number' ? spec.expires_ms : null,
-    createdMs: typeof sbx.created_ms === 'number' ? sbx.created_ms : 0,
-    stateChangedMs: typeof sbx.state_changed_ms === 'number' ? sbx.state_changed_ms : 0,
-    terminatedMs: typeof sbx.terminated_ms === 'number' ? sbx.terminated_ms : null,
+    life: spec?.life || null,
+    expiresMs: finiteNum(spec?.expires_ms),
+    createdMs: finiteNum(sbx.created_ms) ?? 0,
+    stateChangedMs: finiteNum(sbx.state_changed_ms) ?? 0,
+    terminatedMs: finiteNum(sbx.terminated_ms),
   };
 }
 
-export function mapSandboxList(res: SandboxListResponse): RsiboxBox[] {
-  const boxes = (res.items ?? []).filter((item) => Boolean(item?.id)).map(mapSandbox);
+export function mapSandboxList(res: Wire<SandboxListResponse>): RsiboxBox[] {
+  const boxes = (res?.items ?? []).flatMap((item) => (item?.id ? [mapSandbox(item)] : []));
 
   // Sort active boxes first (running before pending), then newest first
   const stateRank = (state: string): number => {
@@ -338,20 +377,25 @@ export function mapSandboxList(res: SandboxListResponse): RsiboxBox[] {
 }
 
 export function mapLifecycleEvents(
-  res: SandboxLifecycleEventsResponse,
+  res: Wire<SandboxLifecycleEventsResponse>,
 ): RsiboxLifecycleEventsResult {
-  const items: RsiboxLifecycleEvent[] = (res.items ?? []).map((e) => ({
-    seq: typeof e.seq === 'number' ? e.seq : 0,
-    state: typeof e.state === 'string' ? e.state : '',
-    tsMs: typeof e.ts_ms === 'number' ? e.ts_ms : 0,
+  const items: RsiboxLifecycleEvent[] = (res?.items ?? []).map((e) => ({
+    seq: finiteNum(e?.seq) ?? 0,
+    state: typeof e?.state === 'string' ? e.state : '',
+    tsMs: finiteNum(e?.ts_ms) ?? 0,
     nodeId: null,
-    reason: typeof e.reason === 'string' ? e.reason : null,
-    reasonCode: typeof e.reason_code === 'string' ? e.reason_code : null,
+    reason: typeof e?.reason === 'string' ? e.reason : null,
+    reasonCode: typeof e?.reason_code === 'string' ? e.reason_code : null,
   }));
   return {
     items,
-    truncated: Boolean(res.truncated),
+    truncated: res?.truncated === true,
   };
+}
+
+/** Display label for the signed-in principal (user email, else organisation name). */
+export function accountLabelFromMe(me: Wire<MeResponse>): string | undefined {
+  return me?.user?.email || me?.organization?.name || undefined;
 }
 
 export function parseSizeToMb(spec: string | undefined): number | null {
@@ -363,7 +407,7 @@ export function parseSizeToMb(spec: string | undefined): number | null {
   if (!match) {
     return null;
   }
-  const value = Number.parseFloat(match[1]);
+  const value = Number.parseFloat(match[1] ?? '');
   if (!Number.isFinite(value) || value <= 0) {
     return null;
   }
@@ -406,7 +450,7 @@ export function parseAcceleratorSpec(
     return undefined;
   }
   let target = trimmed;
-  let count = Math.floor(posNum(explicitCount) ?? 1);
+  let count = posInt(explicitCount) ?? 1;
   const colonIdx = trimmed.lastIndexOf(':');
   if (colonIdx > 0) {
     const rawCount = trimmed.slice(colonIdx + 1).trim();
@@ -432,18 +476,21 @@ export function parseAcceleratorSpec(
 
 export function buildCreateSandboxRequest(input: CreateBoxInput): CreateSandboxPayload {
   const cpu: NonNullable<CreateSandboxRequest['spec']>['cpu'] = {};
-  if (posNum(input.cores)) {
-    cpu.vcpus = Math.floor(input.cores!);
+  const vcpus = posInt(input.cores);
+  if (vcpus !== null) {
+    cpu.vcpus = vcpus;
   }
-  if (posNum(input.memoryGiB)) {
-    cpu.memory_mb = Math.round(input.memoryGiB! * 1024);
+  const memoryMb = gibToMb(input.memoryGiB);
+  if (memoryMb !== null) {
+    cpu.memory_mb = memoryMb;
   }
+  const diskMb = gibToMb(input.diskGiB);
 
   const accelerator = parseAcceleratorSpec(input.accelerator, input.acceleratorCount);
   const spec: NonNullable<CreateSandboxRequest['spec']> = {
     runtime: 'sandbox-vm',
     ...(Object.keys(cpu).length > 0 ? { cpu } : {}),
-    ...(posNum(input.diskGiB) ? { disk_mb: Math.round(input.diskGiB! * 1024) } : {}),
+    ...(diskMb !== null ? { disk_mb: diskMb } : {}),
     ...(accelerator ? { accelerator } : {}),
     ...(input.life?.trim() ? { life: input.life.trim() } : {}),
     ...(input.network ? { network: input.network } : {}),
@@ -466,13 +513,9 @@ export function buildJupyterCreateSandboxRequest(
     throw new Error('Jupyter requires a Linux sandbox; class=mps is unsupported.');
   }
 
-  const cores = posNum(opts?.cores) ? Math.floor(opts!.cores!) : 2;
-  const memoryMb =
-    parseSizeToMb(opts?.memory) ??
-    (posNum(opts?.memoryGiB) ? Math.round(opts!.memoryGiB! * 1024) : 4096);
-  const diskMb =
-    parseSizeToMb(opts?.disk) ??
-    (posNum(opts?.diskGiB) ? Math.round(opts!.diskGiB! * 1024) : 51200);
+  const cores = posInt(opts?.cores) ?? 2;
+  const memoryMb = parseSizeToMb(opts?.memory) ?? gibToMb(opts?.memoryGiB) ?? 4096;
+  const diskMb = parseSizeToMb(opts?.disk) ?? gibToMb(opts?.diskGiB) ?? 51200;
   const allowCidrs =
     opts?.allowCidrs && opts.allowCidrs.length > 0 ? opts.allowCidrs : ['0.0.0.0/0'];
 
@@ -529,7 +572,7 @@ export function buildJupyterEndpointUrls(tunnel: {
     throw new Error(`Invalid tunnel host "${tunnel.host}".`);
   }
   const authority =
-    tunnel.tls_port && tunnel.tls_port !== INGRESS_TLS_PORT
+    tunnel.tls_port !== undefined && tunnel.tls_port > 0 && tunnel.tls_port !== INGRESS_TLS_PORT
       ? `${tunnel.host}:${tunnel.tls_port}`
       : tunnel.host;
   return {
@@ -589,16 +632,16 @@ export function parseCodePrepareOutput(raw: string): {
   try {
     const start = trimmed.startsWith('{') ? 0 : trimmed.indexOf('{');
     const end = trimmed.lastIndexOf('}');
-    parsed = JSON.parse(start >= 0 && end > start ? trimmed.slice(start, end + 1) : trimmed);
+    parsed = JSON.parse(start >= 0 && end > start ? trimmed.slice(start, end + 1) : trimmed) as unknown;
   } catch {
     throw new Error('Invalid VS Code preparation response.');
   }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     throw new Error('Invalid VS Code preparation response.');
   }
   const rec = parsed as Record<string, unknown>;
   const tunnelRec =
-    rec.tunnel && typeof rec.tunnel === 'object' && !Array.isArray(rec.tunnel)
+    typeof rec.tunnel === 'object' && rec.tunnel !== null && !Array.isArray(rec.tunnel)
       ? (rec.tunnel as Record<string, unknown>)
       : null;
 
@@ -625,11 +668,11 @@ export function parseCodeReadyLine(line: string): CodeTunnelStatus | null {
   const body = clean.slice(CODE_READY_PREFIX.length);
   let parsed: unknown;
   try {
-    parsed = JSON.parse(body);
+    parsed = JSON.parse(body) as unknown;
   } catch {
     throw new Error('Invalid VS Code tunnel readiness response.');
   }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     throw new Error('Invalid VS Code tunnel readiness response.');
   }
   const rec = parsed as Record<string, unknown>;
@@ -673,7 +716,7 @@ export function computeCodeTunnelName(
 export function stripCodeLogPrefix(line: string): { level?: string; text: string } {
   const match = CODE_LOG_PREFIX_RE.exec(line);
   if (match) {
-    return { level: match[1], text: match[2] };
+    return { level: match[1] ?? '', text: match[2] ?? '' };
   }
   return { text: line };
 }
@@ -704,8 +747,8 @@ export function parseCodeEditorUrl(stdout: string): CodeTunnelLink | null {
   if (!match) {
     return null;
   }
-  const tunnelName = match[1];
-  const remoteFolder = match[2] && match[2].length > 0 ? match[2] : DEFAULT_JUPYTER_WORKSPACE;
+  const tunnelName = match[1] ?? '';
+  const remoteFolder = match[2] || DEFAULT_JUPYTER_WORKSPACE;
   return {
     url: match[0],
     tunnelName,
@@ -725,11 +768,11 @@ const DEVICE_AUTH_PATTERNS: RegExp[] = [
 
 export function parseDeviceAuthPrompt(text: string): DeviceAuthPrompt | null {
   for (const pattern of DEVICE_AUTH_PATTERNS) {
-    const match = pattern.exec(text);
-    if (match) {
+    const [, uri, code] = pattern.exec(text) ?? [];
+    if (uri && code) {
       return {
-        verificationUri: match[1].replace(/[.,;)]+$/, ''),
-        userCode: match[2].toUpperCase(),
+        verificationUri: uri.replace(/[.,;)]+$/, ''),
+        userCode: code.toUpperCase(),
       };
     }
   }
@@ -750,7 +793,7 @@ export function parseLifeToMs(life: string | null | undefined): number | null {
   let match: RegExpExecArray | null;
   while ((match = tokenRe.exec(trimmed)) !== null) {
     matched = true;
-    const value = Number.parseInt(match[1], 10);
+    const value = Number.parseInt(match[1] ?? '', 10);
     const unit = match[2];
     if (unit === 'd') {
       totalMs += value * 86_400_000;
@@ -817,7 +860,7 @@ export function formatTtl(
     };
   }
   const pct =
-    totalMs && totalMs > 0 ? Math.max(0, Math.min(100, (remainingMs / totalMs) * 100)) : null;
+    totalMs !== null && totalMs > 0 ? Math.max(0, Math.min(100, (remainingMs / totalMs) * 100)) : null;
   let urgency: TtlInfo['urgency'] = 'normal';
   if (remainingMs < 5 * 60_000) {
     urgency = 'critical';

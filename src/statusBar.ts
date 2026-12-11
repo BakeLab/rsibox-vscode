@@ -30,14 +30,28 @@ export class RsiboxStatusBar implements vscode.Disposable {
       clearInterval(this.timer);
       this.timer = undefined;
     }
-    const active = this.boxes.filter((b) => isActiveBoxState(b.state) && b.expiresMs !== null);
-    if (!this.authenticated || active.length === 0) {
+    const intervalMs = this.desiredTickMs();
+    if (intervalMs === null) {
       return;
     }
-    const soonest = Math.min(...active.map((b) => b.expiresMs as number));
+    this.timer = setInterval(() => {
+      this.render();
+      // Switch to per-second ticks once the soonest expiry drops under 15 minutes,
+      // even if no state update arrives (polling stops while the view is hidden).
+      if (this.desiredTickMs() !== intervalMs) {
+        this.startTick();
+      }
+    }, intervalMs);
+  }
+
+  private desiredTickMs(): number | null {
+    const active = this.boxes.filter((b) => isActiveBoxState(b.state) && b.expiresMs !== null);
+    if (!this.authenticated || active.length === 0) {
+      return null;
+    }
+    const soonest = Math.min(...active.map((b) => b.expiresMs ?? Number.POSITIVE_INFINITY));
     const remaining = soonest - Date.now();
-    const intervalMs = remaining < 15 * 60_000 ? 1_000 : 15_000;
-    this.timer = setInterval(() => this.render(), intervalMs);
+    return remaining < 15 * 60_000 ? 1_000 : 15_000;
   }
 
   private render(): void {

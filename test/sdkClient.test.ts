@@ -9,6 +9,16 @@ import { CODE_REMOTE_SCRIPT, JUPYTER_REMOTE_SCRIPT } from '../src/guestScripts';
 import type { DeviceAuthPrompt } from '../src/parsers';
 import { RsiboxClientError, RsiboxSdkClient } from '../src/sdkClient';
 
+function requestUrl(input: RequestInfo | URL): string {
+  if (typeof input === 'string') return input;
+  return input instanceof URL ? input.href : input.url;
+}
+
+function bodyText(init: RequestInit | undefined): string {
+  assert.equal(typeof init?.body, 'string', 'expected a JSON string request body');
+  return init?.body as string;
+}
+
 function headerValues(headers: Headers | undefined): string[] {
   const vals: string[] = [];
   headers?.forEach((v) => vals.push(v));
@@ -80,7 +90,7 @@ describe('RsiboxSdkClient', () => {
     let waitCalls = 0;
 
     const mockFetch: typeof globalThis.fetch = async (input, init) => {
-      const url = typeof input === 'string' ? input : input.toString();
+      const url = requestUrl(input);
       const method = init?.method ?? 'GET';
       const headers = new Headers(init?.headers);
       const body = typeof init?.body === 'string' ? init.body : undefined;
@@ -191,10 +201,10 @@ describe('RsiboxSdkClient', () => {
     let getSandboxCalls = 0;
 
     const mockFetch: typeof globalThis.fetch = async (input, init) => {
-      const url = typeof input === 'string' ? input : input.toString();
+      const url = requestUrl(input);
       const method = init?.method ?? 'GET';
       if (method === 'POST' && url.endsWith('/compute/v1/sandboxes')) {
-        createBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        createBody = JSON.parse(bodyText(init)) as Record<string, unknown>;
         return jsonResponse(
           makeSandbox({
             id: 'sbx_jup',
@@ -248,7 +258,7 @@ describe('RsiboxSdkClient', () => {
         );
       }
       if (method === 'POST' && url.endsWith('/compute/v1/sandboxes/sbx_jup/exec')) {
-        execBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        execBody = JSON.parse(bodyText(init)) as Record<string, unknown>;
         return jsonResponse({ exec_id: 'ex_jup', run_id: 'run_1' });
       }
       if (method === 'GET' && url.includes('/compute/v1/execs/ex_jup/output')) {
@@ -288,7 +298,7 @@ describe('RsiboxSdkClient', () => {
     );
 
     assert.equal(getSandboxCalls, 1);
-    assert.deepEqual((createBody?.spec as Record<string, unknown>)?.ingress, {
+    assert.deepEqual((createBody?.spec as Record<string, unknown>).ingress, {
       ports: [8888],
       allow_cidrs: ['0.0.0.0/0'],
     });
@@ -339,14 +349,14 @@ describe('RsiboxSdkClient', () => {
     let servePollCount = 0;
 
     const mockFetch: typeof globalThis.fetch = async (input, init) => {
-      const url = typeof input === 'string' ? input : input.toString();
+      const url = requestUrl(input);
       const method = init?.method ?? 'GET';
       if (method === 'GET' && url.endsWith('/compute/v1/sandboxes/sbx_code')) {
         return jsonResponse(makeSandbox({ id: 'sbx_code', state: 'running', network: 'gateway', allowed_hosts: [] }));
       }
       if (method === 'POST' && url.endsWith('/compute/v1/sandboxes/sbx_code/exec')) {
         execCount += 1;
-        const body = JSON.parse(String(init?.body)) as { cmd: string[] };
+        const body = JSON.parse(bodyText(init)) as { cmd: string[] };
         assert.equal(body.cmd[3], CODE_REMOTE_SCRIPT);
         return jsonResponse({ exec_id: execCount === 1 ? 'ex_prep' : 'ex_serve', run_id: `run_${execCount}` });
       }
@@ -429,7 +439,7 @@ describe('RsiboxSdkClient', () => {
   it('reuses an already-connected VS Code Remote Tunnel during prepare without starting serve', async () => {
     let execCount = 0;
     const mockFetch: typeof globalThis.fetch = async (input, init) => {
-      const url = typeof input === 'string' ? input : input.toString();
+      const url = requestUrl(input);
       const method = init?.method ?? 'GET';
       if (method === 'GET' && url.endsWith('/compute/v1/sandboxes/sbx_ready')) {
         return jsonResponse(makeSandbox({ id: 'sbx_ready', state: 'running' }));
@@ -487,12 +497,12 @@ describe('RsiboxSdkClient', () => {
       let directUploadSawProject = false;
 
       const mockFetch: typeof globalThis.fetch = async (input, init) => {
-        const url = typeof input === 'string' ? input : input.toString();
+        const url = requestUrl(input);
         const method = init?.method ?? 'GET';
         const headers = new Headers(init?.headers);
 
         if (method === 'POST' && url.endsWith('/compute/v1/sandboxes/sbx_fs/files/direct-transfer')) {
-          const req = JSON.parse(String(init?.body)) as { op: string; path: string };
+          const req = JSON.parse(bodyText(init)) as { op: string; path: string };
           if (req.op === 'put') {
             return jsonResponse({
               available: true,
@@ -587,6 +597,38 @@ describe('RsiboxSdkClient', () => {
     apiKey = 'good_key';
     const projects = await client.listProjects();
     assert.deepEqual(projects, []);
+  });
+
+  it('cancels requests when credentials change while the key is being read', async () => {
+    const seenAuth: Array<string | null> = [];
+    let releaseOldKey: (key: string) => void = () => undefined;
+    let keyReads = 0;
+    const client = new RsiboxSdkClient({
+      getApiUrl: () => 'https://rsibox.ai',
+      getApiKey: () => {
+        keyReads += 1;
+        // First read is slow (SecretStorage) and returns the signed-out key.
+        return keyReads === 1
+          ? new Promise<string>((resolve) => { releaseOldKey = resolve; })
+          : Promise.resolve('new_key');
+      },
+      getProject: () => undefined,
+      setProject: async () => undefined,
+      log: () => undefined,
+      fetch: async (_input, init) => {
+        seenAuth.push(new Headers(init?.headers).get('Authorization'));
+        return jsonResponse({ items: [] });
+      },
+    });
+
+    const inFlight = client.listProjects();
+    await new Promise((r) => setImmediate(r));
+    client.resetClient(); // sign-out / key change happens mid-read
+    releaseOldKey('old_key');
+    await assert.rejects(inFlight, (error: unknown) => error instanceof RsiboxClientError && error.kind === 'CANCELLED');
+    await client.listProjects();
+
+    assert.deepEqual(seenAuth, ['Bearer new_key']);
   });
 
   it('propagates cancellation cleanly via AbortSignal', async () => {
