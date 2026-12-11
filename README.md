@@ -4,6 +4,13 @@ A lightweight, zero-runtime-dependency VS Code extension for managing [RSIBox](h
 
 Powered directly by the official `@rsibox/sdk` TypeScript SDK — **no separate CLI installation required**.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/overview-dark.png">
+  <img src="docs/screenshots/overview-light.png" alt="RSIBox Control Center beside a sample notebook" width="1440">
+</picture>
+
+*UI preview with sample data. Control Center with GPU, region, Jupyter ingress and lifetime indicators. The surrounding editor and notebook output are illustrative.*
+
 ## Features
 
 - **Direct Official `@rsibox/sdk` Integration (Zero CLI Required)**: Talks directly to the RSIBox HTTPS API using the official TypeScript SDK bundled directly into the extension with zero runtime dependencies.
