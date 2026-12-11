@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { writeAll } from './fileWrites';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import {
@@ -881,7 +882,7 @@ export class RsiboxSdkClient {
       const result = await client.downloadFile(boxId, remotePath, {
         signal,
         onChunk: async (chunk) => {
-          await out.write(chunk);
+          await writeAll(chunk, async (remaining) => (await out.write(remaining)).bytesWritten);
         },
       });
       await out.close();
