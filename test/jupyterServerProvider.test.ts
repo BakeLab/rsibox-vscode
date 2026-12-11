@@ -51,8 +51,8 @@ function makeFakeVscode(opts?: {
   const vs = {
     Uri: { parse: (v: string) => ({ toString: () => v }) as unknown as vscode.Uri },
     EventEmitter: FakeEmitter,
-    CancellationError: class extends Error { name = 'CancellationError'; },
-    ProgressLocation: { Notification: 15 as vscode.ProgressLocation },
+    CancellationError: class extends Error { override name = 'CancellationError'; },
+    ProgressLocation: { Notification: 15 },
     extensions: { getExtension: () => opts?.ext },
     commands: {
       executeCommand: async <T = unknown>(command: string, ...args: unknown[]) => {
@@ -96,7 +96,7 @@ describe('RsiboxJupyterServerProvider', () => {
       { id: 'sb_cpu', label: 'cpu-dev' },
     ]);
 
-    await provider.resolveJupyterServer(servers[0], TOKEN);
+    await provider.resolveJupyterServer(servers[0]!, TOKEN);
     assert.ok(provider.getCachedConnection('sb_h100'));
     boxes = [makeBox({ id: 'sb_h100', name: 'nb-h100', state: 'terminated' })];
     assert.deepEqual(await provider.provideJupyterServers(TOKEN), []);
@@ -121,10 +121,10 @@ describe('RsiboxJupyterServerProvider', () => {
 
     const first = await provider.resolveJupyterServer(req, TOKEN);
     assert.equal(calls.length, 1);
-    assert.equal(calls[0].opts?.noBrowser, true);
+    assert.equal(calls[0]?.opts?.noBrowser, true);
     assert.equal(first.connectionInformation?.baseUrl.toString(), 'https://sb_1.rsibox.ai');
-    assert.equal(first.connectionInformation?.token, 'secret_tok_1');
-    assert.deepEqual(first.connectionInformation?.headers, { Authorization: 'token secret_tok_1' });
+    assert.equal(first.connectionInformation.token, 'secret_tok_1');
+    assert.deepEqual(first.connectionInformation.headers, { Authorization: 'token secret_tok_1' });
 
     // Cache hit avoids redundant CLI spawn
     assert.equal((await provider.resolveJupyterServer(req, TOKEN)).connectionInformation?.token, 'secret_tok_1');
@@ -140,6 +140,58 @@ describe('RsiboxJupyterServerProvider', () => {
     assert.equal(getFireCount(), 2);
     assert.equal((await provider.resolveJupyterServer(req, TOKEN)).connectionInformation?.token, 'secret_tok_3');
     assert.ok(logs.every((l) => !l.includes('secret_tok_')));
+  });
+
+  it('cancels a server resolution that straddles sign-out/project switch', async () => {
+    let release: (info: JupyterConnectionInfo) => void = () => undefined;
+    const client: JupyterSdkClient = {
+      listBoxes: async () => [makeBox({ id: 'sb_1' })],
+      startJupyter: () => new Promise<JupyterConnectionInfo>((resolve) => { release = resolve; }),
+    };
+    const { vs } = makeFakeVscode();
+    const provider = new RsiboxJupyterServerProvider({ client, vscode: vs });
+
+    const pending = provider.resolveJupyterServer({ id: 'sb_1', label: 'sb_1' }, TOKEN);
+    await new Promise((r) => setImmediate(r));
+    provider.invalidateAll(); // e.g. sign-out while the bootstrap is still running
+    release(makeInfo('sb_1', 'old_account_tok'));
+    await assert.rejects(pending, vs.CancellationError);
+    assert.equal(provider.getCachedConnection('sb_1'), undefined);
+  });
+
+  it('discards a box list returned after the session changed', async () => {
+    let release: (boxes: RsiboxBox[]) => void = () => undefined;
+    const client: JupyterSdkClient = {
+      listBoxes: () => new Promise<RsiboxBox[]>((resolve) => { release = resolve; }),
+      startJupyter: async () => makeInfo('sb_1', 'token'),
+    };
+    const provider = new RsiboxJupyterServerProvider({ client, vscode: makeFakeVscode().vs });
+    const pending = provider.provideJupyterServers(TOKEN);
+    provider.invalidateAll();
+    release([makeBox({ id: 'sb_1' })]);
+    assert.deepEqual(await pending, []);
+  });
+
+  it('treats user cancellation of "Start & Copy URL" as a no-op rather than an error', async () => {
+    const errors: string[] = [];
+    const { vs } = makeFakeVscode({ warningChoice: 'Start & Copy URL' });
+    const cancelled: vscode.CancellationToken = { ...TOKEN, isCancellationRequested: true };
+    Object.assign(vs.window, {
+      showErrorMessage: async (m: string) => (errors.push(m), undefined),
+      // The user pressed "Cancel" on the progress notification.
+      withProgress: async (_o: unknown, task: (p: { report: () => void }, t: vscode.CancellationToken) => unknown) =>
+        task({ report: () => undefined }, cancelled),
+    });
+    const client: JupyterSdkClient = {
+      listBoxes: async () => [],
+      startJupyter: async (_id, _opts, cb) => {
+        assert.equal(cb?.signal?.aborted, true);
+        throw new DOMException('Aborted', 'AbortError');
+      },
+    };
+    const provider = new RsiboxJupyterServerProvider({ client, vscode: vs });
+    await provider.connectJupyter(makeBox({ id: 'sb_1', name: 'gpu-1' }));
+    assert.deepEqual(errors, []);
   });
 
   it('registers collection, creates GPU sandbox via commandProvider, handles cancellation, and disposes cleanly', async () => {
@@ -175,15 +227,15 @@ describe('RsiboxJupyterServerProvider', () => {
 
     assert.equal(await provider.registerIfAvailable(), true);
     assert.equal(collection?.id, RSIBOX_JUPYTER_COLLECTION_ID);
-    assert.equal(collection?.label, RSIBOX_JUPYTER_COLLECTION_LABEL);
+    assert.equal(collection.label, RSIBOX_JUPYTER_COLLECTION_LABEL);
 
-    const cmds = await collection!.commandProvider!.provideCommands(undefined, TOKEN);
-    assert.equal(Array.isArray(cmds) && cmds[0].label, CREATE_JUPYTER_SANDBOX_COMMAND_LABEL);
+    const cmds = await collection.commandProvider!.provideCommands(undefined, TOKEN);
+    assert.equal(Array.isArray(cmds) && cmds[0]?.label, CREATE_JUPYTER_SANDBOX_COMMAND_LABEL);
 
-    const created = await collection!.commandProvider!.handleCommand((cmds as Array<{ label: string }>)[0], TOKEN);
+    const created = await collection.commandProvider!.handleCommand((cmds as Array<{ label: string }>)[0]!, TOKEN);
     assert.equal(created?.id, 'sb_new');
-    assert.equal(created?.label, 'exp-h100 (H100 · [us-east-1] · Jupyter :8888)');
-    assert.deepEqual(created?.connectionInformation?.headers, { Authorization: 'token tok_new' });
+    assert.equal(created.label, 'exp-h100 (H100 · [us-east-1] · Jupyter :8888)');
+    assert.deepEqual(created.connectionInformation?.headers, { Authorization: 'token tok_new' });
     assert.deepEqual(calls[0], { boxId: undefined, opts: { noBrowser: true, workspace: '/root/workspace', accelerator: 'h100', name: 'exp-h100' } });
     assert.equal(boxesChanged, 1);
 
@@ -201,7 +253,7 @@ describe('RsiboxJupyterServerProvider', () => {
     const pMissing = new RsiboxJupyterServerProvider({ client, vscode: missing.vs });
     assert.equal(await pMissing.registerIfAvailable(), false);
     await pMissing.connectJupyter();
-    assert.match(missing.warnings[0], /ms-toolsai\.jupyter/);
+    assert.match(missing.warnings[0] ?? '', /ms-toolsai\.jupyter/);
     assert.deepEqual(missing.executed, [{ command: 'workbench.extensions.installExtension', args: [JUPYTER_EXTENSION_ID] }]);
 
     // Extension without API -> registerIfAvailable returns false

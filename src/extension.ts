@@ -7,6 +7,7 @@ import {
 } from './controlCenterView';
 import { JUPYTER_EXTENSION_ID, RsiboxJupyterServerProvider } from './jupyterServerProvider';
 import {
+  accountLabelFromMe,
   buildRemoteTunnelUriString,
   formatAccelerator,
   formatDurationMs,
@@ -23,6 +24,8 @@ import { RsiboxStatusBar } from './statusBar';
 const SECRET_API_KEY = 'rsibox.apiKey';
 const STATE_ACTIVE_PROJECT = 'rsibox.activeProject';
 const RSIBOX_PORTAL_URL = 'https://rsibox.ai';
+
+type MoreAction = 'jupyter' | 'exec' | 'pkg' | 'upload' | 'download' | 'events' | 'json' | 'copy' | 'stop';
 
 const REMOTE_TUNNELS_EXTENSION_IDS = [
   'ms-vscode.remote-server',
@@ -68,7 +71,10 @@ export function activate(context: vscode.ExtensionContext): void {
   };
 
   let pollTimer: NodeJS.Timeout | undefined;
-  let refreshInFlight: Promise<void> | null = null;
+  // Bumped whenever credentials, API origin, or project change. A refresh that started
+  // under an older generation must not publish its (stale) results.
+  let sessionGeneration = 0;
+  let refreshInFlight: { generation: number; promise: Promise<void> } | null = null;
 
   const updateState = (patch: Partial<ControlCenterState>) => {
     state = { ...state, ...patch };
@@ -103,10 +109,17 @@ export function activate(context: vscode.ExtensionContext): void {
     }, intervalSec * 1000);
   };
 
-  const refreshAll = async (options?: { silent?: boolean }): Promise<void> => {
+  const refreshAll = (options?: { silent?: boolean }): Promise<void> => {
     if (refreshInFlight) {
-      return refreshInFlight;
+      if (refreshInFlight.generation === sessionGeneration) {
+        return refreshInFlight.promise;
+      }
+      // The in-flight refresh was started with stale credentials/project; its results
+      // will be discarded, so queue a fresh refresh behind it instead of joining it.
+      return refreshInFlight.promise.then(() => refreshAll(options));
     }
+    const generation = sessionGeneration;
+    const isStale = () => generation !== sessionGeneration;
     const run = async () => {
       if (state.status !== 'ready') {
         client.resetClient();
@@ -117,7 +130,10 @@ export function activate(context: vscode.ExtensionContext): void {
           client.listProjects(),
           client.listBoxes(),
         ]);
-
+        if (isStale()) {
+          updateState({ refreshing: false });
+          return;
+        }
         let currentProject =
           context.globalState.get<string>(STATE_ACTIVE_PROJECT) ?? state.currentProject;
         if (currentProject && projects.length > 0 && !projects.some((p) => p.slug === currentProject)) {
@@ -125,8 +141,8 @@ export function activate(context: vscode.ExtensionContext): void {
           await context.globalState.update(STATE_ACTIVE_PROJECT, undefined);
           client.resetClient();
         }
-        if (!currentProject && projects.length > 0) {
-          currentProject = projects.find((p) => p.slug === 'default')?.slug ?? projects[0].slug;
+        if (!currentProject) {
+          currentProject = (projects.find((p) => p.slug === 'default') ?? projects[0])?.slug ?? '';
         }
 
         let offers = state.offers;
@@ -145,12 +161,16 @@ export function activate(context: vscode.ExtensionContext): void {
         if (!accountLabel || !options?.silent) {
           try {
             const me = await client.getMe();
-            accountLabel = me.user?.email || me.organization?.name || undefined;
+            accountLabel = accountLabelFromMe(me);
           } catch {
             // Non-fatal; keep existing label if /v1/me is temporarily unavailable
           }
         }
 
+        if (isStale()) {
+          updateState({ refreshing: false });
+          return;
+        }
         updateState({
           status: 'ready',
           errorMessage: undefined,
@@ -169,6 +189,12 @@ export function activate(context: vscode.ExtensionContext): void {
         }
         startPollingIfNeeded();
       } catch (err) {
+        if (isStale()) {
+          // Failure of a request made with superseded credentials/project; the queued
+          // refresh for the current session will report its own outcome.
+          updateState({ refreshing: false });
+          return;
+        }
         if (err instanceof RsiboxClientError) {
           if (err.kind === 'NOT_AUTHENTICATED') {
             stopPolling();
@@ -201,10 +227,25 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     };
 
-    refreshInFlight = run().finally(() => {
-      refreshInFlight = null;
+    const promise = run().finally(() => {
+      if (refreshInFlight?.promise === promise) {
+        refreshInFlight = null;
+      }
     });
-    return refreshInFlight;
+    refreshInFlight = { generation, promise };
+    return promise;
+  };
+
+  /**
+   * Drops everything tied to the current credentials/API origin/project: the cached SDK
+   * client, cached Jupyter connections (which embed server tokens), the account label,
+   * and — via the generation bump — the results of any refresh still in flight.
+   */
+  const invalidateSession = (clear?: Partial<ControlCenterState>) => {
+    sessionGeneration += 1;
+    client.resetClient();
+    jupyterProvider.invalidateAll();
+    updateState({ status: 'loading', accountLabel: undefined, projects: [], boxes: [], offers: null, ...clear });
   };
 
   const pickBox = async (prompt: string, onlyActive = false): Promise<RsiboxBox | undefined> => {
@@ -274,10 +315,9 @@ export function activate(context: vscode.ExtensionContext): void {
         () => client.verifyApiKey(apiKey),
       );
       await context.secrets.store(SECRET_API_KEY, apiKey);
-      client.resetClient();
-      jupyterProvider.invalidateAll();
+      invalidateSession();
       await refreshAll();
-      const who = me.user?.email || me.organization?.name || 'RSIBox';
+      const who = accountLabelFromMe(me) ?? 'RSIBox';
       void vscode.window.showInformationMessage(`Signed in to RSIBox as ${who}.`);
     } catch (err) {
       const choice = await vscode.window.showErrorMessage(
@@ -302,9 +342,9 @@ export function activate(context: vscode.ExtensionContext): void {
     const hadStoredKey = Boolean(await context.secrets.get(SECRET_API_KEY));
     await context.secrets.delete(SECRET_API_KEY);
     await context.globalState.update(STATE_ACTIVE_PROJECT, undefined);
-    client.resetClient();
-    jupyterProvider.invalidateAll();
-    updateState({ currentProject: '', accountLabel: undefined });
+    // Clear the previous account's boxes immediately so nothing can act on them while
+    // the post-sign-out refresh is running.
+    invalidateSession({ status: 'loading', currentProject: '', projects: [], boxes: [], offers: null });
     await refreshAll();
 
     const latestStatus: ControlCenterState['status'] = state.status;
@@ -350,8 +390,8 @@ export function activate(context: vscode.ExtensionContext): void {
     }
     try {
       await client.useProject(picked.slug);
-      jupyterProvider.invalidateAll();
-      updateState({ currentProject: picked.slug });
+      // Boxes/offers belong to the previous project; drop them until the refresh lands.
+      invalidateSession({ status: 'loading', currentProject: picked.slug, boxes: [], offers: null });
       await refreshAll();
     } catch (err) {
       void vscode.window.showErrorMessage(
@@ -554,19 +594,20 @@ export function activate(context: vscode.ExtensionContext): void {
     if (!box) {
       return;
     }
+    const packageSets: Array<vscode.QuickPickItem & { value: PackageSetName }> = [
+      {
+        label: 'accelerator',
+        description: 'GPU drivers, CUDA/ROCm toolkit & ML runtime dependencies',
+        value: 'accelerator',
+      },
+      {
+        label: 'docker',
+        description: 'Docker Engine & container runtime',
+        value: 'docker',
+      },
+    ];
     const picked = await vscode.window.showQuickPick(
-      [
-        {
-          label: 'accelerator',
-          description: 'GPU drivers, CUDA/ROCm toolkit & ML runtime dependencies',
-          value: 'accelerator' as PackageSetName,
-        },
-        {
-          label: 'docker',
-          description: 'Docker Engine & container runtime',
-          value: 'docker' as PackageSetName,
-        },
-      ],
+      packageSets,
       { placeHolder: `Install package set in ${box.name || box.id.slice(0, 12)}` },
     );
     if (!picked) {
@@ -607,10 +648,11 @@ export function activate(context: vscode.ExtensionContext): void {
       canSelectMany: false,
       openLabel: 'Upload to Box',
     });
-    if (!pickedFiles || pickedFiles.length === 0) {
+    const picked = pickedFiles?.[0];
+    if (!picked) {
       return;
     }
-    const localPath = pickedFiles[0].fsPath;
+    const localPath = picked.fsPath;
     const defaultRemote = `/root/workspace/${path.basename(localPath)}`;
     const remotePath = await vscode.window.showInputBox({
       title: 'Destination Path in Box',
@@ -701,10 +743,10 @@ export function activate(context: vscode.ExtensionContext): void {
         '----------------------------------------------------------------------',
         ...history.items.map((ev, idx) => {
           const ts = new Date(ev.tsMs).toISOString();
-          const nextTs =
-            idx + 1 < history.items.length
-              ? history.items[idx + 1].tsMs
-              : ev.state !== 'terminated' && ev.state !== 'failed'
+          const next = history.items[idx + 1];
+          const nextTs = next
+            ? next.tsMs
+            : ev.state !== 'terminated' && ev.state !== 'failed'
                 ? now
                 : ev.tsMs;
           const dur = nextTs > ev.tsMs ? formatDurationMs(nextTs - ev.tsMs) : '-';
@@ -787,7 +829,7 @@ export function activate(context: vscode.ExtensionContext): void {
       return;
     }
     const active = isActiveBoxState(box.state);
-    const items: Array<vscode.QuickPickItem & { action: string }> = [];
+    const items: Array<vscode.QuickPickItem & { action: MoreAction }> = [];
 
     if (box.state === 'running') {
       items.push({
@@ -930,6 +972,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
   const provider = new RsiboxControlCenterProvider(state, {
     onMessage: handleWebviewMessage,
+    log,
     onVisibilityChanged: (visible) => {
       if (visible) {
         void refreshAll({ silent: true });
@@ -965,8 +1008,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration('rsibox.apiUrl')) {
-        client.resetClient();
-        jupyterProvider.invalidateAll();
+        invalidateSession();
         void refreshAll();
       } else if (e.affectsConfiguration('rsibox.refreshIntervalSeconds')) {
         startPollingIfNeeded();
@@ -974,8 +1016,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
     context.secrets.onDidChange((e) => {
       if (e.key === SECRET_API_KEY) {
-        client.resetClient();
-        jupyterProvider.invalidateAll();
+        invalidateSession();
         void refreshAll({ silent: true });
       }
     }),

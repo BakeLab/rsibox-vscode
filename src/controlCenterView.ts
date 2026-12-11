@@ -1,6 +1,15 @@
 import { randomBytes } from 'node:crypto';
-import * as vscode from 'vscode';
-import type { CreateBoxInput, RsiboxBox, RsiboxProject, RsiboxProjectOffers } from './parsers';
+import type * as vscode from 'vscode';
+import {
+  ACTIVE_BOX_STATES,
+  TERMINAL_BOX_STATES,
+  type RsiboxBox,
+  type RsiboxProject,
+  type RsiboxProjectOffers,
+} from './parsers';
+import { escapeHtml, parseWebviewMessage, type WebviewToExtensionMessage } from './webviewProtocol';
+
+export type { WebviewToExtensionMessage };
 
 export type ControlCenterStatus =
   | 'loading'
@@ -23,24 +32,10 @@ export interface ControlCenterState {
   lastUpdatedMs: number | null;
 }
 
-export type WebviewToExtensionMessage =
-  | { type: 'ready' }
-  | { type: 'refresh' }
-  | { type: 'login' }
-  | { type: 'openPortal' }
-  | { type: 'switchProject' }
-  | { type: 'copyText'; text: string; label?: string }
-  | { type: 'openSettings' }
-  | { type: 'showOutput' }
-  | { type: 'createBox'; payload: CreateBoxInput }
-  | { type: 'openDesktop'; boxId: string }
-  | { type: 'openWeb'; boxId: string }
-  | { type: 'connectJupyter'; boxId: string }
-  | { type: 'moreActions'; boxId: string };
-
 export interface ControlCenterCallbacks {
   onMessage: (message: WebviewToExtensionMessage) => void;
   onVisibilityChanged: (visible: boolean) => void;
+  log?: (line: string) => void;
 }
 
 const RSIBOX_MARK_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="18" height="18" aria-hidden="true"><mask id="rsibox-m" maskUnits="userSpaceOnUse" x="0" y="0" width="120" height="120"><path d="M53.9 11.5Q60 8 66.1 11.5L99 30.5Q105 34 105 41L105 79Q105 86 99 89.5L66.1 108.5Q60 112 53.9 108.5L21 89.5Q15 86 15 79L15 41Q15 34 21 30.5Z" fill="#fff"/><path d="M60 60L15 34" stroke="#000" stroke-width="3" stroke-linecap="round"/><path d="M60 60L105 34" stroke="#000" stroke-width="3" stroke-linecap="round"/><path d="M60 60L60 112" stroke="#000" stroke-width="3" stroke-linecap="round"/><path d="M30 62.2Q30 60 31.9 61.1L43.1 67.6Q45 68.7 45 70.9L45 83.8Q45 86 43.1 84.9L31.9 78.4Q30 77.3 30 75.1ZM75 70.9Q75 68.7 76.9 67.6L88.1 61.1Q90 60 90 62.2L90 75.1Q90 77.3 88.1 78.4L76.9 84.9Q75 86 75 83.8ZM46.9 35.1Q45 34 46.9 32.9L58.1 26.4Q60 25.3 61.9 26.4L73.1 32.9Q75 34 73.1 35.1L61.9 41.6Q60 42.7 58.1 41.6Z" fill="#000"/><path d="M52.7 34.6Q51.6 34 52.7 33.4L58.9 29.8Q60 29.1 61.1 29.8L67.3 33.4Q68.4 34 67.3 34.6L61.1 38.2Q60 38.9 58.9 38.2Z" fill="#fff"/></mask><rect width="120" height="120" fill="currentColor" mask="url(#rsibox-m)"/></svg>`;
@@ -69,11 +64,21 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
     this.view = webviewView;
     webviewView.webview.options = {
       enableScripts: true,
+      // The view loads no local files; deny all local resource access.
+      localResourceRoots: [],
     };
 
-    webviewView.webview.html = this.buildHtml(webviewView.webview);
+    webviewView.webview.html = buildControlCenterHtml(
+      randomBytes(16).toString('hex'),
+      webviewView.webview.cspSource,
+    );
 
-    webviewView.webview.onDidReceiveMessage((msg: WebviewToExtensionMessage) => {
+    webviewView.webview.onDidReceiveMessage((raw: unknown) => {
+      const msg = parseWebviewMessage(raw);
+      if (!msg) {
+        this.callbacks.log?.('[warn] Ignoring malformed message from Control Center webview.');
+        return;
+      }
       if (msg.type === 'ready') {
         this.postState();
       }
@@ -100,7 +105,7 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
 
   openCreatePanel(): void {
     if (this.view) {
-      this.view.show?.(true);
+      this.view.show(true);
       void this.view.webview.postMessage({ type: 'openCreatePanel' });
     }
   }
@@ -117,17 +122,28 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
     }
     void this.view.webview.postMessage({ type: 'state', state: this.state });
   }
+}
 
-  private buildHtml(webview: vscode.Webview): string {
-    const nonce = randomBytes(16).toString('hex');
-    const csp = [
-      `default-src 'none'`,
-      `img-src ${webview.cspSource} data:`,
-      `style-src 'nonce-${nonce}'`,
-      `script-src 'nonce-${nonce}'`,
-    ].join('; ');
+/**
+ * Builds the Control Center webview document.
+ *
+ * Security invariants (covered by test/controlCenterView.test.ts):
+ * - strict CSP: `default-src 'none'`, nonce-only scripts and styles, no inline
+ *   `style=` attributes or `on*=` handlers (both are blocked by that CSP);
+ * - every dynamic value rendered via `innerHTML` goes through `esc()` (= {@link escapeHtml});
+ * - no credentials are ever part of the state posted to the webview.
+ */
+export function buildControlCenterHtml(nonce: string, cspSource: string): string {
+  const csp = [
+    `default-src 'none'`,
+    `img-src ${cspSource} data:`,
+    `style-src 'nonce-${nonce}'`,
+    `script-src 'nonce-${nonce}'`,
+    `base-uri 'none'`,
+    `form-action 'none'`,
+  ].join('; ');
 
-    return `<!DOCTYPE html>
+  return `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
@@ -516,6 +532,9 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
     gap: 10px;
   }
   .create-panel.hidden { display: none; }
+  /* Initially hidden; the script toggles element.style.display (CSSOM is CSP-safe,
+     whereas inline style attributes are blocked by the nonce-only style-src). */
+  #filterTabs, #errorBanner, #createProgressBanner { display: none; }
   .create-header {
     display: flex;
     align-items: center;
@@ -887,7 +906,7 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
         <span class="dot dot-muted"></span>
         <span>Connecting…</span>
       </span>
-      <div class="filter-tabs" id="filterTabs" style="display:none">
+      <div class="filter-tabs" id="filterTabs">
         <button class="filter-tab active" data-filter="active">Active</button>
         <button class="filter-tab" data-filter="all">All</button>
       </div>
@@ -895,8 +914,8 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
   </header>
 
   <main class="content">
-    <div id="errorBanner" class="banner banner-error" style="display:none"></div>
-    <div id="createProgressBanner" class="banner banner-progress" style="display:none"></div>
+    <div id="errorBanner" class="banner banner-error"></div>
+    <div id="createProgressBanner" class="banner banner-progress"></div>
     <section id="createPanel" class="create-panel hidden"></section>
     <section id="mainBody"></section>
   </main>
@@ -919,8 +938,8 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
     network: 'gateway',
   };
 
-  const ACTIVE_STATES = new Set(['running', 'creating', 'scheduled', 'queued', 'requested', 'powering_off']);
-  const TERMINAL_STATES = new Set(['terminated', 'failed', 'stopped', 'powered_off', 'terminating']);
+  const ACTIVE_STATES = new Set(${JSON.stringify(ACTIVE_BOX_STATES)});
+  const TERMINAL_STATES = new Set(${JSON.stringify(TERMINAL_BOX_STATES)});
 
   const projectBtn = document.getElementById('projectBtn');
   const projectLabel = document.getElementById('projectLabel');
@@ -950,13 +969,7 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
     renderMainBody();
   });
 
-  function esc(str) {
-    return String(str ?? '')
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
-  }
+  const esc = ${escapeHtml.toString()};
 
   function parseLifeMs(life) {
     if (!life) return null;
@@ -1371,7 +1384,7 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
               '<span class="ttl-val ' + ttl.urgency + '" data-ttl-text="' + esc(box.id) + '">' + esc(ttl.text) + '</span>' +
             '</div>' +
             (ttl.pct !== null
-              ? '<div class="ttl-track"><div class="ttl-bar ' + ttl.urgency + '" data-ttl-bar="' + esc(box.id) + '" style="width:' + ttl.pct.toFixed(1) + '%"></div></div>'
+              ? '<div class="ttl-track"><div class="ttl-bar ' + ttl.urgency + '" data-ttl-bar="' + esc(box.id) + '"></div></div>'
               : '') +
           '</div>'
         : '';
@@ -1442,6 +1455,8 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
     mainBody.querySelectorAll('[data-more]').forEach((btn) => {
       btn.addEventListener('click', () => vscode.postMessage({ type: 'moreActions', boxId: btn.dataset.more }));
     });
+    // Bar widths are applied through CSSOM rather than inline style attributes (CSP).
+    tickTtls();
   }
 
   function tickTtls() {
@@ -1487,5 +1502,4 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
 </script>
 </body>
 </html>`;
-  }
 }

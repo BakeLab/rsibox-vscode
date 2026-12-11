@@ -155,14 +155,18 @@
     "watch": "node esbuild.mjs --watch",
     "test": "node esbuild.mjs --tests && node --test dist-test/*.test.js",
     "package": "npx @vscode/vsce package --no-dependencies",
-    "vscode:prepublish": "npm run build"
+    "vscode:prepublish": "npm run build",
+    "lint": "eslint . --max-warnings=0"
   },
-  "dependencies": {},
   "devDependencies": {
+    "@eslint/js": "^9.39.5",
     "@types/node": "^22.10.0",
     "@types/vscode": "^1.85.0",
     "@vscode/vsce": "^3.2.0",
     "esbuild": "^0.25.0",
-    "typescript": "^5.7.0"
+    "eslint": "^9.39.5",
+    "jiti": "^2.7.0",
+    "typescript": "^5.7.0",
+    "typescript-eslint": "^8.75.0"
   }
 }
