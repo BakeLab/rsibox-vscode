@@ -1,0 +1,168 @@
+{
+  "name": "rsibox-vscode",
+  "displayName": "RSIBox",
+  "description": "Manage RSIBox cloud GPU & CPU sandboxes, attach local .ipynb notebooks directly to GPU Jupyter kernels, and connect via Remote Tunnels.",
+  "version": "0.2.0",
+  "publisher": "rsibox",
+  "license": "MIT",
+  "icon": "media/icon.png",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/BakeLab/rsibox-vscode"
+  },
+  "bugs": {
+    "url": "https://github.com/BakeLab/rsibox-vscode/issues"
+  },
+  "homepage": "https://rsibox.ai",
+  "categories": [
+    "Other",
+    "Machine Learning",
+    "Visualization"
+  ],
+  "keywords": [
+    "rsibox",
+    "sandbox",
+    "gpu",
+    "cloud",
+    "jupyter",
+    "notebook",
+    "ipynb",
+    "remote-tunnels",
+    "vscode"
+  ],
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "activationEvents": [
+    "onView:rsibox.controlCenter",
+    "onNotebook:jupyter-notebook"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "rsibox",
+          "title": "RSIBox",
+          "icon": "media/rsibox-activity.svg"
+        }
+      ]
+    },
+    "views": {
+      "rsibox": [
+        {
+          "type": "webview",
+          "id": "rsibox.controlCenter",
+          "name": "Control Center"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "rsibox.refresh",
+        "title": "Refresh Boxes",
+        "category": "RSIBox"
+      },
+      {
+        "command": "rsibox.login",
+        "title": "Sign In",
+        "category": "RSIBox"
+      },
+      {
+        "command": "rsibox.logout",
+        "title": "Sign Out",
+        "category": "RSIBox"
+      },
+      {
+        "command": "rsibox.switchProject",
+        "title": "Switch Project",
+        "category": "RSIBox"
+      },
+      {
+        "command": "rsibox.createBox",
+        "title": "New Box",
+        "category": "RSIBox"
+      },
+      {
+        "command": "rsibox.openDesktop",
+        "title": "Open Box in Desktop VS Code",
+        "category": "RSIBox"
+      },
+      {
+        "command": "rsibox.openWeb",
+        "title": "Open Box in VS Code Web",
+        "category": "RSIBox"
+      },
+      {
+        "command": "rsibox.connectJupyter",
+        "title": "Attach Jupyter Kernel",
+        "category": "RSIBox",
+        "icon": "$(notebook)"
+      },
+      {
+        "command": "rsibox.stopBox",
+        "title": "Stop Box",
+        "category": "RSIBox"
+      },
+      {
+        "command": "rsibox.installPackageSet",
+        "title": "Install Package Set",
+        "category": "RSIBox"
+      },
+      {
+        "command": "rsibox.uploadFile",
+        "title": "Upload File to Box",
+        "category": "RSIBox"
+      },
+      {
+        "command": "rsibox.downloadFile",
+        "title": "Download File from Box",
+        "category": "RSIBox"
+      },
+      {
+        "command": "rsibox.showOutput",
+        "title": "Show Output",
+        "category": "RSIBox"
+      }
+    ],
+    "configuration": {
+      "title": "RSIBox",
+      "properties": {
+        "rsibox.apiUrl": {
+          "type": "string",
+          "default": "",
+          "description": "Optional RSIBox API origin override (defaults to RSIBOX_API_URL or https://rsibox.ai)."
+        },
+        "rsibox.refreshIntervalSeconds": {
+          "type": "number",
+          "default": 15,
+          "minimum": 5,
+          "maximum": 300,
+          "description": "Auto-refresh interval in seconds while the RSIBox Control Center is visible."
+        },
+        "rsibox.defaultWorkspacePath": {
+          "type": "string",
+          "default": "/root/workspace",
+          "description": "Default remote folder path opened inside Desktop VS Code and used as the Jupyter server workspace."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "npm run typecheck && npm run build",
+    "typecheck": "tsc --noEmit",
+    "build": "node esbuild.mjs",
+    "watch": "node esbuild.mjs --watch",
+    "test": "node esbuild.mjs --tests && node --test dist-test/*.test.js",
+    "package": "npx @vscode/vsce package --no-dependencies",
+    "vscode:prepublish": "npm run build"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^3.2.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.0"
+  }
+}
