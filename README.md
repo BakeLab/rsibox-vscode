@@ -39,6 +39,8 @@ Powered directly by the official `@rsibox/sdk` TypeScript SDK — **no separate 
 
 ## Prerequisites
 
+**VS Code 1.92 or newer** is required. Its extension host includes Node.js 20, as required by the bundled RSIBox SDK. No separate Node.js installation is needed.
+
 1. **Authenticate with RSIBox** using any of:
    - Click **Sign in with API Key** in the RSIBox sidebar (or run `RSIBox: Sign In` from the Command Palette) — stored securely in VS Code `SecretStorage`.
    - Set `RSIBOX_API_KEY` in your environment.

@@ -72,6 +72,9 @@ export class RsiboxJupyterServerProvider
   private readonly cache = new Map<string, { server: JupyterServer; info: JupyterConnectionInfo }>();
   private collection: JupyterServerCollection | undefined;
   private registering: Promise<boolean> | null = null;
+  // Bumped by invalidate*(); a server start that began before an invalidation (sign-out,
+  // project/API switch, box stop) must not repopulate the cache with its stale token.
+  private cacheGeneration = 0;
   readonly onDidChangeServers: vscode.Event<void>;
 
   constructor(private readonly opts: RsiboxJupyterProviderOptions) {
@@ -81,8 +84,8 @@ export class RsiboxJupyterServerProvider
 
   get isRegistered(): boolean { return this.collection !== undefined; }
   getCachedConnection(boxId: string): JupyterConnectionInfo | undefined { return this.cache.get(boxId)?.info; }
-  invalidateBox(boxId: string): void { this.cache.delete(boxId); this.changeEmitter.fire(); }
-  invalidateAll(): void { this.cache.clear(); this.changeEmitter.fire(); }
+  invalidateBox(boxId: string): void { this.cacheGeneration += 1; this.cache.delete(boxId); this.changeEmitter.fire(); }
+  invalidateAll(): void { this.cacheGeneration += 1; this.cache.clear(); this.changeEmitter.fire(); }
   notifyServersChanged(): void { this.changeEmitter.fire(); }
 
   async registerIfAvailable(): Promise<boolean> {
@@ -113,20 +116,24 @@ export class RsiboxJupyterServerProvider
 
   async provideJupyterServers(token: vscode.CancellationToken): Promise<JupyterServer[]> {
     if (token.isCancellationRequested) return [];
+    const generation = this.cacheGeneration;
     let boxes: RsiboxBox[];
     try { boxes = await this.opts.client.listBoxes(); } catch (err) {
       this.opts.log?.(`[jupyter] Failed to list boxes: ${err instanceof Error ? err.message : String(err)}`);
       return [];
     }
+    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the token can flip during the await above; TS keeps the stale narrowing
     if (token.isCancellationRequested) return [];
+    if (generation !== this.cacheGeneration) return [];
     const running = boxes.filter((b) => b.state === 'running');
     const runningIds = new Set(running.map((b) => b.id));
     for (const id of this.cache.keys()) if (!runningIds.has(id)) this.cache.delete(id);
-    running.sort((a, b) =>
-      (hasBoxTunnelPort(b, JUPYTER_DEFAULT_PORT) ? 1 : 0) - (hasBoxTunnelPort(a, JUPYTER_DEFAULT_PORT) ? 1 : 0) ||
-      (b.accelerator ? 1 : 0) - (a.accelerator ? 1 : 0) ||
-      b.createdMs - a.createdMs,
-    );
+    running.sort((a, b) => {
+      const byTunnel = Number(hasBoxTunnelPort(b, JUPYTER_DEFAULT_PORT)) - Number(hasBoxTunnelPort(a, JUPYTER_DEFAULT_PORT));
+      if (byTunnel !== 0) return byTunnel;
+      const byGpu = Number(b.accelerator !== null) - Number(a.accelerator !== null);
+      return byGpu !== 0 ? byGpu : b.createdMs - a.createdMs;
+    });
     return running.map((box) => ({ id: box.id, label: formatJupyterServerLabel(box) }));
   }
 
@@ -134,8 +141,9 @@ export class RsiboxJupyterServerProvider
     if (token.isCancellationRequested) throw new this.opts.vscode.CancellationError();
     const cached = this.cache.get(server.id);
     if (cached) return { ...cached.server, label: server.label || cached.server.label };
+    const generation = this.cacheGeneration;
     const info = await this.startWithProgress(`Starting Jupyter server on ${server.label}…`, server.id, { noBrowser: true, workspace: this.defaultWorkspace() }, token);
-    return this.cacheServer(info, info.boxId || server.id, server.label);
+    return this.cacheServer(info, info.boxId || server.id, server.label, generation);
   }
 
   provideCommands(_value: string | undefined, token: vscode.CancellationToken): JupyterServerCommand[] {
@@ -148,7 +156,7 @@ export class RsiboxJupyterServerProvider
     if (command.label !== CREATE_JUPYTER_SANDBOX_COMMAND_LABEL) return undefined;
     if (token.isCancellationRequested) throw new this.opts.vscode.CancellationError();
     const { vscode: vs } = this.opts;
-    const gpus = this.opts.getOffers?.()?.gpus?.offered ?? [];
+    const gpus = this.opts.getOffers?.()?.gpus.offered ?? [];
     const items: Array<vscode.QuickPickItem & { accelerator?: string }> = [
       ...(gpus.length > 0 ? gpus : ['h100']).map((gpu) => ({
         label: `$(chip) ${gpu.toUpperCase()} GPU`,
@@ -159,6 +167,7 @@ export class RsiboxJupyterServerProvider
     ];
     const picked = await vs.window.showQuickPick(items, { title: 'Create New RSIBox Sandbox for Jupyter', placeHolder: 'Select compute accelerator for the new Jupyter sandbox' });
     if (!picked) return undefined;
+    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- the token can flip while the quick pick is open; TS keeps the stale narrowing
     if (token.isCancellationRequested) throw new vs.CancellationError();
     const rawName = await vs.window.showInputBox({
       title: 'Sandbox Name (optional)',
@@ -167,6 +176,7 @@ export class RsiboxJupyterServerProvider
     });
     if (rawName === undefined) return undefined;
     const name = rawName.trim();
+    const generation = this.cacheGeneration;
     const info = await this.startWithProgress(
       picked.accelerator ? `Creating ${picked.accelerator.toUpperCase()} RSIBox for Jupyter…` : 'Creating RSIBox for Jupyter…',
       undefined,
@@ -174,7 +184,7 @@ export class RsiboxJupyterServerProvider
       token,
     );
     const label = formatLabel(name || info.boxId.slice(0, 12), [picked.accelerator?.toUpperCase(), info.region && `[${info.region}]`, `Jupyter :${info.port}`]);
-    const resolved = this.cacheServer(info, info.boxId, label);
+    const resolved = this.cacheServer(info, info.boxId, label, generation);
     this.changeEmitter.fire();
     this.opts.onBoxesChanged?.();
     return resolved;
@@ -225,7 +235,8 @@ export class RsiboxJupyterServerProvider
 
   private defaultWorkspace(): string { return this.opts.getDefaultWorkspace?.().trim() || '/root/workspace'; }
 
-  private cacheServer(info: JupyterConnectionInfo, id: string, label: string): JupyterServer {
+  private cacheServer(info: JupyterConnectionInfo, id: string, label: string, generation: number): JupyterServer {
+    if (generation !== this.cacheGeneration) throw new this.opts.vscode.CancellationError();
     const server: JupyterServer = {
       id,
       label,
@@ -247,7 +258,7 @@ export class RsiboxJupyterServerProvider
         if (ac.signal.aborted || outerToken?.isCancellationRequested || progressToken.isCancellationRequested) throw new vs.CancellationError();
         throw err;
       } finally {
-        subs.forEach((d) => d?.dispose());
+        for (const d of subs) d?.dispose();
       }
     }));
   }
@@ -259,7 +270,7 @@ export class RsiboxJupyterServerProvider
       const resolved = await this.resolveJupyterServer({ id: box.id, label: formatJupyterServerLabel(box) }, NOOP_TOKEN);
       const ci = resolved.connectionInformation;
       const base = ci?.baseUrl.toString();
-      const url = base && ci?.token ? `${base}${base.includes('?') ? '&' : '?'}token=${ci.token}` : base;
+      const url = base && ci?.token ? `${base}${base.includes('?') ? '&' : '?'}token=${encodeURIComponent(ci.token)}` : base;
       const notify = async () => {
         const action = await vs.window.showInformationMessage(`Jupyter server ready on ${name}. Select "RSIBox GPU Sandboxes" in any .ipynb Kernel Picker.`, 'Copy Tokenized URL', 'Open in Browser');
         if (action === 'Copy Tokenized URL' && url) {
@@ -272,6 +283,8 @@ export class RsiboxJupyterServerProvider
       if (nonBlocking) void notify(); else await notify();
       return true;
     } catch (err) {
+      // User-initiated cancellation is not a failure; do not raise an error toast.
+      if (err instanceof vs.CancellationError) return false;
       void vs.window.showErrorMessage(`Failed to start Jupyter on ${name}: ${err instanceof Error ? err.message : String(err)}`);
       return false;
     }

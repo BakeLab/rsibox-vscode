@@ -36,6 +36,15 @@ import {
 } from '../src/parsers';
 
 describe('SDK response mappers', () => {
+  it('handles incomplete responses without assuming box compatibility', () => {
+    assert.deepEqual(mapProjectList(null), []);
+    assert.deepEqual(mapSandboxList({ items: [null, { id: 'sbx_unknown', state: 'running', spec: null }] }).map((box) => ({
+      runtime: box.runtime, network: box.network, compatible: isBoxCodeCompatible(box).ok,
+    })), [{ runtime: 'unknown', network: 'unknown', compatible: false }]);
+    assert.deepEqual(mapProjectOffers({ gpus: null, limits: null }).gpus.offered, []);
+    assert.deepEqual(mapLifecycleEvents(null), { items: [], truncated: false });
+  });
+
   it('maps ProjectListResponse', () => {
     const projects = mapProjectList({
       items: [
@@ -66,7 +75,7 @@ describe('SDK response mappers', () => {
       name: 'Default Project',
       createdAt: 1700000000,
     });
-    assert.equal(projects[1].name, 'gpu-lab');
+    assert.equal(projects[1]?.name, 'gpu-lab');
   });
 
   it('maps ProjectOffersResponse including nullable limits', () => {
@@ -88,7 +97,7 @@ describe('SDK response mappers', () => {
     });
     assert.equal(offers.project, 'gpu-lab');
     assert.deepEqual(offers.gpus.offered, ['h100', 'b200']);
-    assert.equal(offers.gpus.perGpuLimits[0].vcpus, 16);
+    assert.equal(offers.gpus.perGpuLimits[0]?.vcpus, 16);
     assert.equal(offers.limits.maxSandboxes, 10);
     assert.equal(offers.limits.maxAccelerators, 4);
     assert.equal(offers.limits.maxLifeSeconds, 86400);
@@ -187,14 +196,14 @@ describe('SDK response mappers', () => {
       boxes.map((b) => b.id),
       ['sbx_gpu', 'sbx_creating', 'sbx_old'],
     );
-    assert.equal(boxes[0].region, 'us-west-2');
-    assert.equal(hasBoxTunnelPort(boxes[0], 8888), true);
-    assert.equal(hasBoxTunnelPort(boxes[0], 9999), false);
-    assert.equal(formatAccelerator(boxes[0].accelerator), 'H100 ×2');
-    assert.equal(formatMemoryMb(boxes[0].memoryMb), '32 GiB');
-    assert.equal(isBoxCodeCompatible(boxes[0]).ok, true);
-    assert.equal(isBoxCodeCompatible(boxes[1]).ok, false);
-    assert.equal(isBoxCodeCompatible(boxes[2]).ok, false);
+    assert.equal(boxes[0]!.region, 'us-west-2');
+    assert.equal(hasBoxTunnelPort(boxes[0]!, 8888), true);
+    assert.equal(hasBoxTunnelPort(boxes[0]!, 9999), false);
+    assert.equal(formatAccelerator(boxes[0]!.accelerator), 'H100 ×2');
+    assert.equal(formatMemoryMb(boxes[0]!.memoryMb), '32 GiB');
+    assert.equal(isBoxCodeCompatible(boxes[0]!).ok, true);
+    assert.equal(isBoxCodeCompatible(boxes[1]!).ok, false);
+    assert.equal(isBoxCodeCompatible(boxes[2]!).ok, false);
   });
 
   it('maps SandboxLifecycleEventsResponse', () => {
@@ -207,11 +216,17 @@ describe('SDK response mappers', () => {
     });
     assert.equal(res.truncated, false);
     assert.equal(res.items.length, 2);
-    assert.equal(res.items[1].reason, 'ready');
+    assert.equal(res.items[1]?.reason, 'ready');
   });
 });
 
 describe('SDK request builders & validators', () => {
+  it('does not round fractional CPU or accelerator counts down to zero', () => {
+    assert.equal(buildCreateSandboxRequest({ cores: 0.5 }).spec?.cpu?.vcpus, undefined);
+    assert.equal(buildJupyterCreateSandboxRequest({ cores: 0.5 }, 8888).spec?.cpu?.vcpus, 2);
+    assert.deepEqual(parseAcceleratorSpec('h100', 0.5), { model: 'h100', count: 1 });
+  });
+
   it('parses sizes and accelerator specs', () => {
     assert.equal(parseSizeToMb('4GiB'), 4096);
     assert.equal(parseSizeToMb('512MiB'), 512);

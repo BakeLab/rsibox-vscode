@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { writeAll } from './fileWrites';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import {
@@ -34,6 +35,7 @@ import {
   mapLifecycleEvents,
   mapProjectList,
   mapProjectOffers,
+  mapSandbox,
   mapSandboxList,
   parseCodePrepareOutput,
   parseCodeReadyLine,
@@ -103,13 +105,18 @@ export interface RsiboxSdkClientOptions {
   codeReadyTimeoutMs?: number;
 }
 
+function abortReason(signal: AbortSignal | undefined): Error {
+  const reason: unknown = signal?.reason;
+  return reason instanceof Error ? reason : new DOMException('Operation cancelled.', 'AbortError');
+}
+
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   if (ms <= 0) {
     return Promise.resolve();
   }
   return new Promise<void>((resolve, reject) => {
     if (signal?.aborted) {
-      reject(signal.reason ?? new DOMException('Operation cancelled.', 'AbortError'));
+      reject(abortReason(signal));
       return;
     }
     const timer = setTimeout(() => {
@@ -118,7 +125,7 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
     }, ms);
     const onAbort = () => {
       clearTimeout(timer);
-      reject(signal?.reason ?? new DOMException('Operation cancelled.', 'AbortError'));
+      reject(abortReason(signal));
     };
     signal?.addEventListener('abort', onAbort, { once: true });
   });
@@ -137,6 +144,7 @@ function formatBytes(bytes: number): string {
 export class RsiboxSdkClient {
   private readonly opts: RsiboxSdkClientOptions;
   private cachedClient: RsiboxClient | null = null;
+  private clientGeneration = 0;
   private readonly tunnelPollIntervalMs: number;
   private readonly tunnelWaitTimeoutMs: number;
   private readonly codeReadyTimeoutMs: number;
@@ -150,6 +158,7 @@ export class RsiboxSdkClient {
 
   resetClient(): void {
     this.cachedClient = null;
+    this.clientGeneration += 1;
   }
 
   private createSdkClient(overrides?: Partial<RsiboxClientOptions>): RsiboxClient {
@@ -170,9 +179,16 @@ export class RsiboxSdkClient {
     if (this.cachedClient) {
       return this.cachedClient;
     }
+    // resetClient() may run (sign-out, key change, project switch) while the API key is
+    // being read; never cache a client built from credentials that were reset meanwhile.
+    const generation = this.clientGeneration;
     const apiKey = (await this.opts.getApiKey())?.trim() || undefined;
-    this.cachedClient = this.createSdkClient(apiKey ? { apiKey } : undefined);
-    return this.cachedClient;
+    if (generation !== this.clientGeneration) {
+      throw new RsiboxClientError('CANCELLED', 'Session changed while reading credentials. Retry the operation.');
+    }
+    const client = this.createSdkClient(apiKey ? { apiKey } : undefined);
+    this.cachedClient = client;
+    return client;
   }
 
   private wrapError(err: unknown, signal?: AbortSignal): RsiboxClientError {
@@ -252,11 +268,11 @@ export class RsiboxSdkClient {
       let resolvedSlug = slug?.trim() || this.opts.getProject()?.trim() || process.env.RSIBOX_PROJECT?.trim() || '';
       if (!resolvedSlug) {
         const projects = mapProjectList(await client.listProjects(signal));
-        if (projects.length === 0) {
+        const fallback = projects.find((p) => p.slug === 'default') ?? projects[0];
+        if (!fallback) {
           throw new RsiboxClientError('API_ERROR', 'No projects accessible to this credential.');
         }
-        resolvedSlug =
-          projects.find((p) => p.slug === 'default')?.slug ?? projects[0].slug;
+        resolvedSlug = fallback.slug;
       }
       const res = await client.getProjectOffers(resolvedSlug, signal);
       return mapProjectOffers(res);
@@ -450,7 +466,7 @@ export class RsiboxSdkClient {
         reportLine(`Box ${submitted.id} (${submitted.state}) — waiting until running…`);
         box = await this.waitUntilRunning(client, submitted, reportLine, signal);
       } else {
-        const id = boxId!.trim();
+        const id = boxId?.trim() ?? '';
         reportLine(`Connecting to Box ${id}…`);
         box = await client.getSandbox(id, signal);
         if (isPendingBoxState(box.state)) {
@@ -465,10 +481,12 @@ export class RsiboxSdkClient {
           `Box ${box.id} is ${box.state}; Jupyter requires a running Box.`,
         );
       }
-      if (box.spec.runtime !== 'sandbox-vm') {
+      // Normalise through mapSandbox: the API may report runtimes/fields newer than the SDK types.
+      const boxInfo = mapSandbox(box);
+      if (boxInfo.runtime !== 'sandbox-vm') {
         throw new RsiboxClientError('API_ERROR', 'Jupyter requires a Linux sandbox-vm Box.');
       }
-      if (box.network !== 'gateway') {
+      if (boxInfo.network !== 'gateway') {
         throw new RsiboxClientError(
           'API_ERROR',
           'Jupyter requires gateway networking for TLS ingress.',
@@ -542,8 +560,9 @@ export class RsiboxSdkClient {
       if (!clean) {
         return;
       }
-      this.opts.log(clean);
-      callbacks?.onLine?.(clean);
+      const safe = redactSecrets(clean);
+      this.opts.log(safe);
+      callbacks?.onLine?.(safe);
     };
 
     try {
@@ -560,11 +579,12 @@ export class RsiboxSdkClient {
           `Box ${box.id} is ${box.state}; VS Code requires a running Box.`,
         );
       }
-      if (box.spec.runtime !== 'sandbox-vm') {
+      const boxInfo = mapSandbox(box);
+      if (boxInfo.runtime !== 'sandbox-vm') {
         throw new RsiboxClientError('API_ERROR', 'VS Code requires a Linux sandbox-vm Box.');
       }
-      const allowedHosts = box.allowed_hosts ?? box.spec.allowed_hosts ?? [];
-      if (box.network !== 'gateway' || (allowedHosts.length > 0 && !allowedHosts.includes('*'))) {
+      const allowedHosts = boxInfo.allowedHosts ?? [];
+      if (boxInfo.network !== 'gateway' || (allowedHosts.length > 0 && !allowedHosts.includes('*'))) {
         throw new RsiboxClientError(
           'API_ERROR',
           'VS Code requires unrestricted gateway networking.',
@@ -596,7 +616,7 @@ export class RsiboxSdkClient {
         reportLine(prepErrBuf);
       }
       if (prep.exitCode !== null && prep.exitCode !== 0) {
-        const detail = prep.stderr.trim();
+        const detail = redactSecrets(prep.stderr.trim());
         throw new RsiboxClientError(
           'API_ERROR',
           detail
@@ -631,8 +651,13 @@ export class RsiboxSdkClient {
       }
       const combinedSignal = AbortSignal.any(signals);
 
-      let readyStatus: CodeTunnelStatus | null = null;
-      let parseError: Error | null = null;
+      // Written from the streaming callbacks below. A holder object (rather than `let`
+      // locals) keeps TypeScript from narrowing these to their initial null across the
+      // awaited runCommand(), which previously forced unchecked `as` casts.
+      const outcome: { ready: CodeTunnelStatus | null; parseError: Error | null } = {
+        ready: null,
+        parseError: null,
+      };
       let stdoutBuf = '';
       let stderrBuf = '';
       let authWindow = '';
@@ -646,12 +671,12 @@ export class RsiboxSdkClient {
         try {
           const parsedReady = parseCodeReadyLine(line);
           if (parsedReady) {
-            readyStatus = parsedReady;
+            outcome.ready = parsedReady;
             readyAc.abort();
             return;
           }
         } catch (err) {
-          parseError = err instanceof Error ? err : new Error(String(err));
+          outcome.parseError = err instanceof Error ? err : new Error(String(err));
           readyAc.abort();
           return;
         }
@@ -709,7 +734,7 @@ export class RsiboxSdkClient {
               stdoutBuf = lines.pop() ?? '';
               for (const line of lines) {
                 handleStdoutLine(line);
-                if (readyStatus || parseError) {
+                if (outcome.ready || outcome.parseError) {
                   break;
                 }
               }
@@ -725,13 +750,13 @@ export class RsiboxSdkClient {
         if (signal?.aborted) {
           throw new RsiboxClientError('CANCELLED', 'Operation cancelled.', { cause: err });
         }
-        if (parseError) {
-          throw new RsiboxClientError('API_ERROR', (parseError as Error).message, {
-            cause: parseError,
+        if (outcome.parseError) {
+          throw new RsiboxClientError('API_ERROR', outcome.parseError.message, {
+            cause: outcome.parseError,
           });
         }
-        if (readyStatus) {
-          return buildCodeEditorLink((readyStatus as CodeTunnelStatus).name);
+        if (outcome.ready) {
+          return buildCodeEditorLink(outcome.ready.name);
         }
         if (timeoutSignal.aborted) {
           throw new RsiboxClientError(
@@ -746,23 +771,23 @@ export class RsiboxSdkClient {
       if (stderrBuf) {
         reportLine(stderrBuf);
       }
-      if (stdoutBuf && !readyStatus && !parseError) {
+      if (stdoutBuf && !outcome.ready && !outcome.parseError) {
         handleStdoutLine(stdoutBuf);
       }
 
       if (signal?.aborted) {
         throw new RsiboxClientError('CANCELLED', 'Operation cancelled.');
       }
-      if (parseError) {
-        throw new RsiboxClientError('API_ERROR', (parseError as Error).message, {
-          cause: parseError,
+      if (outcome.parseError) {
+        throw new RsiboxClientError('API_ERROR', outcome.parseError.message, {
+          cause: outcome.parseError,
         });
       }
-      if (readyStatus) {
-        return buildCodeEditorLink((readyStatus as CodeTunnelStatus).name);
+      if (outcome.ready) {
+        return buildCodeEditorLink(outcome.ready.name);
       }
-      if (serveResult && serveResult.exitCode !== null && serveResult.exitCode !== 0) {
-        const detail = serveResult.stderr.trim();
+      if (serveResult.exitCode !== null && serveResult.exitCode !== 0) {
+        const detail = redactSecrets(serveResult.stderr.trim());
         throw new RsiboxClientError(
           'API_ERROR',
           detail
@@ -852,14 +877,15 @@ export class RsiboxSdkClient {
     try {
       const client = await this.getClient();
       await fs.mkdir(parentDir, { recursive: true });
-      handle = await fs.open(tmpPath, 'wx');
+      const out = await fs.open(tmpPath, 'wx');
+      handle = out;
       const result = await client.downloadFile(boxId, remotePath, {
         signal,
         onChunk: async (chunk) => {
-          await handle!.write(chunk);
+          await writeAll(chunk, async (remaining) => (await out.write(remaining)).bytesWritten);
         },
       });
-      await handle.close();
+      await out.close();
       handle = null;
       await fs.rename(tmpPath, localPath);
       const summary = `Downloaded ${remotePath} (${formatBytes(result.size)}, sha256 ${result.sha256.slice(0, 12)}…)`;
