@@ -135,17 +135,98 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>RSIBox Control Center</title>
 <style nonce="${nonce}">
-  :root {
+  :root,
+  body.vscode-light,
+  body.vscode-high-contrast-light {
+    color-scheme: light dark;
     --radius: 6px;
     --radius-sm: 4px;
     --border: var(--vscode-panel-border, rgba(128, 128, 128, 0.22));
     --card-bg: var(--vscode-editor-background, rgba(128, 128, 128, 0.06));
     --muted: var(--vscode-descriptionForeground);
-    --green: var(--vscode-charts-green, #3fb950);
-    --amber: var(--vscode-charts-yellow, #d29922);
-    --red: var(--vscode-charts-red, #f85149);
-    --blue: var(--vscode-charts-blue, #58a6ff);
+    --surface-subtle: color-mix(in srgb, var(--vscode-foreground) 4%, transparent);
+    --surface-hover: var(--vscode-toolbar-hoverBackground, color-mix(in srgb, var(--vscode-foreground) 9%, transparent));
+    --border-strong: color-mix(in srgb, var(--vscode-foreground) 22%, var(--border));
+
+    /* RSIBox restrained semantic accents — Light theme defaults */
+    --rsibox-matcha: #5D6B2C;
+    --rsibox-matcha-cta: #5D6B2C;
+    --rsibox-matcha-cta-hover: #4C5824;
+    --rsibox-matcha-cta-fg: #FFFFFF;
+    --rsibox-cocoa: #6B4423;
+    --rsibox-amber: #B45309;
+    --rsibox-cherry: #C82538;
+
+    --rsibox-matcha-tint: color-mix(in srgb, var(--rsibox-matcha) 10%, transparent);
+    --rsibox-matcha-tint-hover: color-mix(in srgb, var(--rsibox-matcha) 16%, transparent);
+    --rsibox-matcha-border: color-mix(in srgb, var(--rsibox-matcha) 38%, var(--border));
+    --rsibox-cocoa-tint: color-mix(in srgb, var(--rsibox-cocoa) 9%, transparent);
+    --rsibox-cocoa-border: color-mix(in srgb, var(--rsibox-cocoa) 30%, var(--border));
+    --rsibox-amber-tint: color-mix(in srgb, var(--rsibox-amber) 11%, transparent);
+    --rsibox-amber-border: color-mix(in srgb, var(--rsibox-amber) 38%, transparent);
+    --rsibox-cherry-tint: color-mix(in srgb, var(--rsibox-cherry) 11%, transparent);
+    --rsibox-cherry-border: color-mix(in srgb, var(--rsibox-cherry) 40%, transparent);
   }
+
+  body.vscode-light,
+  body.vscode-high-contrast-light {
+    color-scheme: light;
+  }
+
+  body.vscode-dark,
+  body.vscode-high-contrast:not(.vscode-high-contrast-light) {
+    color-scheme: dark;
+    --surface-subtle: color-mix(in srgb, var(--vscode-foreground) 5%, transparent);
+    --surface-hover: var(--vscode-toolbar-hoverBackground, color-mix(in srgb, var(--vscode-foreground) 11%, transparent));
+    --border-strong: color-mix(in srgb, var(--vscode-foreground) 26%, var(--border));
+
+    /* RSIBox restrained semantic accents — Dark theme */
+    --rsibox-matcha: #8BC34A;
+    --rsibox-matcha-cta: #64752E;
+    --rsibox-matcha-cta-hover: #738736;
+    --rsibox-matcha-cta-fg: #FFFFFF;
+    --rsibox-cocoa: #D4A373;
+    --rsibox-amber: #F59E0B;
+    --rsibox-cherry: #F87171;
+
+    --rsibox-matcha-tint: color-mix(in srgb, var(--rsibox-matcha) 13%, transparent);
+    --rsibox-matcha-tint-hover: color-mix(in srgb, var(--rsibox-matcha) 21%, transparent);
+    --rsibox-matcha-border: color-mix(in srgb, var(--rsibox-matcha) 42%, var(--border));
+    --rsibox-cocoa-tint: color-mix(in srgb, var(--rsibox-cocoa) 12%, transparent);
+    --rsibox-cocoa-border: color-mix(in srgb, var(--rsibox-cocoa) 34%, var(--border));
+    --rsibox-amber-tint: color-mix(in srgb, var(--rsibox-amber) 14%, transparent);
+    --rsibox-amber-border: color-mix(in srgb, var(--rsibox-amber) 42%, transparent);
+    --rsibox-cherry-tint: color-mix(in srgb, var(--rsibox-cherry) 14%, transparent);
+    --rsibox-cherry-border: color-mix(in srgb, var(--rsibox-cherry) 44%, transparent);
+  }
+
+  @media (prefers-color-scheme: dark) {
+    body:not(.vscode-light):not(.vscode-high-contrast-light) {
+      color-scheme: dark;
+      --surface-subtle: color-mix(in srgb, var(--vscode-foreground) 5%, transparent);
+      --surface-hover: var(--vscode-toolbar-hoverBackground, color-mix(in srgb, var(--vscode-foreground) 11%, transparent));
+      --border-strong: color-mix(in srgb, var(--vscode-foreground) 26%, var(--border));
+
+      --rsibox-matcha: #8BC34A;
+      --rsibox-matcha-cta: #64752E;
+      --rsibox-matcha-cta-hover: #738736;
+      --rsibox-matcha-cta-fg: #FFFFFF;
+      --rsibox-cocoa: #D4A373;
+      --rsibox-amber: #F59E0B;
+      --rsibox-cherry: #F87171;
+
+      --rsibox-matcha-tint: color-mix(in srgb, var(--rsibox-matcha) 13%, transparent);
+      --rsibox-matcha-tint-hover: color-mix(in srgb, var(--rsibox-matcha) 21%, transparent);
+      --rsibox-matcha-border: color-mix(in srgb, var(--rsibox-matcha) 42%, var(--border));
+      --rsibox-cocoa-tint: color-mix(in srgb, var(--rsibox-cocoa) 12%, transparent);
+      --rsibox-cocoa-border: color-mix(in srgb, var(--rsibox-cocoa) 34%, var(--border));
+      --rsibox-amber-tint: color-mix(in srgb, var(--rsibox-amber) 14%, transparent);
+      --rsibox-amber-border: color-mix(in srgb, var(--rsibox-amber) 42%, transparent);
+      --rsibox-cherry-tint: color-mix(in srgb, var(--rsibox-cherry) 14%, transparent);
+      --rsibox-cherry-border: color-mix(in srgb, var(--rsibox-cherry) 44%, transparent);
+    }
+  }
+
   * { box-sizing: border-box; }
   body {
     margin: 0;
@@ -164,14 +245,14 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
     border-radius: var(--radius-sm);
     color: inherit;
     background: transparent;
-    transition: background-color 120ms ease, border-color 120ms ease, opacity 120ms ease;
+    transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, opacity 120ms ease;
   }
   button:focus-visible, input:focus-visible, select:focus-visible {
     outline: 1px solid var(--vscode-focusBorder);
     outline-offset: 1px;
   }
   button:disabled {
-    opacity: 0.48;
+    opacity: 0.45;
     cursor: not-allowed;
   }
 
@@ -209,7 +290,8 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    padding: 3px 8px;
+    height: 24px;
+    padding: 0 8px;
     border-radius: 999px;
     border: 1px solid var(--border);
     background: var(--card-bg);
@@ -220,17 +302,18 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .project-pill:hover {
-    border-color: var(--vscode-focusBorder);
+  .project-pill:hover:not(:disabled) {
+    border-color: var(--border-strong);
+    background: var(--surface-hover);
   }
   .project-pill .chevron {
-    opacity: 0.7;
+    opacity: 0.65;
     font-size: 10px;
   }
   .header-actions {
     display: flex;
     align-items: center;
-    gap: 4px;
+    gap: 5px;
     flex-shrink: 0;
   }
   .icon-btn {
@@ -240,10 +323,11 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
     align-items: center;
     justify-content: center;
     border-radius: var(--radius-sm);
-    color: var(--vscode-foreground);
+    color: var(--muted);
   }
-  .icon-btn:hover {
-    background: var(--vscode-toolbar-hoverBackground, rgba(128, 128, 128, 0.16));
+  .icon-btn:hover:not(:disabled) {
+    color: var(--vscode-foreground);
+    background: var(--surface-hover);
   }
   .icon-btn.spinning svg {
     animation: spin 0.9s linear infinite;
@@ -252,31 +336,40 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
     from { transform: rotate(0deg); }
     to { transform: rotate(360deg); }
   }
+
+  /* Single restrained solid primary CTA (+ New Box / onboarding / create submit) */
   .btn-primary {
-    background: var(--vscode-button-background);
-    color: var(--vscode-button-foreground);
-    padding: 4px 9px;
-    font-weight: 500;
+    background: var(--rsibox-matcha-cta);
+    color: var(--rsibox-matcha-cta-fg);
+    border: 1px solid transparent;
+    height: 26px;
+    padding: 0 10px;
+    font-weight: 600;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     gap: 5px;
+    white-space: nowrap;
   }
   .btn-primary:hover:not(:disabled) {
-    background: var(--vscode-button-hoverBackground);
+    background: var(--rsibox-matcha-cta-hover);
   }
   .btn-secondary {
-    background: var(--vscode-button-secondaryBackground);
-    color: var(--vscode-button-secondaryForeground);
-    padding: 4px 8px;
+    background: var(--surface-subtle);
+    color: var(--vscode-foreground);
+    border: 1px solid var(--border);
+    height: 26px;
+    padding: 0 9px;
     font-weight: 500;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     gap: 5px;
+    white-space: nowrap;
   }
   .btn-secondary:hover:not(:disabled) {
-    background: var(--vscode-button-secondaryHoverBackground, var(--vscode-toolbar-hoverBackground));
+    background: var(--surface-hover);
+    border-color: var(--border-strong);
   }
 
   .header-meta {
@@ -299,15 +392,21 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
     flex-shrink: 0;
   }
   .dot-green {
-    background: var(--green);
-    box-shadow: 0 0 0 2px color-mix(in srgb, var(--green) 24%, transparent);
+    background: var(--rsibox-matcha);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--rsibox-matcha) 24%, transparent);
   }
   .dot-amber {
-    background: var(--amber);
-    box-shadow: 0 0 0 2px color-mix(in srgb, var(--amber) 24%, transparent);
+    background: var(--rsibox-amber);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--rsibox-amber) 24%, transparent);
   }
-  .dot-red { background: var(--red); }
-  .dot-muted { background: var(--muted); opacity: 0.6; }
+  .dot-red {
+    background: var(--rsibox-cherry);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--rsibox-cherry) 22%, transparent);
+  }
+  .dot-muted {
+    background: var(--muted);
+    opacity: 0.55;
+  }
 
   .filter-tabs {
     display: inline-flex;
@@ -319,13 +418,16 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
   }
   .filter-tab {
     font-size: 10.5px;
-    padding: 2px 6px;
+    padding: 2px 7px;
     border-radius: 3px;
     color: var(--muted);
   }
+  .filter-tab:hover:not(.active) {
+    color: var(--vscode-foreground);
+  }
   .filter-tab.active {
-    background: var(--vscode-badge-background);
-    color: var(--vscode-badge-foreground);
+    background: var(--surface-hover);
+    color: var(--vscode-foreground);
     font-weight: 600;
   }
 
@@ -347,10 +449,12 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
     gap: 6px;
   }
   .banner-error {
-    border-color: color-mix(in srgb, var(--red) 55%, var(--border));
+    border-color: var(--rsibox-cherry-border);
+    background: var(--rsibox-cherry-tint);
   }
   .banner-progress {
-    border-color: color-mix(in srgb, var(--blue) 50%, var(--border));
+    border-color: var(--rsibox-matcha-border);
+    background: var(--rsibox-matcha-tint);
   }
   .banner-title {
     font-weight: 600;
@@ -457,13 +561,14 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
     color: var(--vscode-foreground);
   }
   .pill:hover:not(:disabled) {
-    border-color: var(--vscode-focusBorder);
+    border-color: var(--border-strong);
+    background: var(--surface-hover);
   }
   .pill.selected {
-    background: var(--vscode-button-background);
-    color: var(--vscode-button-foreground);
-    border-color: var(--vscode-button-background);
-    font-weight: 500;
+    background: var(--rsibox-matcha-tint);
+    color: var(--rsibox-matcha);
+    border-color: var(--rsibox-matcha);
+    font-weight: 600;
   }
   .grid-3 {
     display: grid;
@@ -490,6 +595,9 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
     border-radius: 0;
     background: var(--vscode-sideBar-background);
   }
+  .stepper button:hover:not(:disabled) {
+    background: var(--surface-hover);
+  }
   .stepper span {
     padding: 0 9px;
     font-size: 12px;
@@ -512,13 +620,14 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
     border: 1px solid var(--border);
     border-radius: var(--radius);
     background: var(--card-bg);
-    padding: 10px 11px;
+    padding: 11px 12px;
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 9px;
+    transition: border-color 140ms ease;
   }
   .box-card:hover {
-    border-color: color-mix(in srgb, var(--vscode-focusBorder) 50%, var(--border));
+    border-color: var(--border-strong);
   }
   .box-top {
     display: flex;
@@ -533,56 +642,87 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
     gap: 2px;
   }
   .box-name {
-    font-size: 12.5px;
+    font-size: 13px;
     font-weight: 600;
+    letter-spacing: -0.01em;
+    line-height: 1.3;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+  .box-meta-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
   }
   .box-id-btn {
     font-family: var(--vscode-editor-font-family, monospace);
     font-size: 10.5px;
     color: var(--muted);
-    padding: 0;
+    padding: 1px 0;
     text-align: left;
     display: inline-flex;
     align-items: center;
     gap: 4px;
+    max-width: 100%;
+    overflow: hidden;
+  }
+  .box-id-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .box-id-btn .copy-ico {
+    flex-shrink: 0;
+    opacity: 0.45;
+    transition: opacity 120ms ease;
   }
   .box-id-btn:hover {
     color: var(--vscode-foreground);
   }
+  .box-id-btn:hover .copy-ico {
+    opacity: 0.9;
+  }
+  .box-id-btn.copied {
+    color: var(--rsibox-matcha);
+  }
+
   .status-pill {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    padding: 2px 7px;
+    height: 20px;
+    padding: 0 7px;
     border-radius: 999px;
     font-size: 10.5px;
     font-weight: 600;
+    line-height: 1;
     text-transform: lowercase;
     border: 1px solid var(--border);
     flex-shrink: 0;
   }
   .status-running {
-    color: var(--green);
-    border-color: color-mix(in srgb, var(--green) 40%, transparent);
-    background: color-mix(in srgb, var(--green) 12%, transparent);
+    color: var(--rsibox-matcha);
+    border-color: var(--rsibox-matcha-border);
+    background: var(--rsibox-matcha-tint);
   }
   .status-pending {
-    color: var(--amber);
-    border-color: color-mix(in srgb, var(--amber) 40%, transparent);
-    background: color-mix(in srgb, var(--amber) 12%, transparent);
+    color: var(--rsibox-amber);
+    border-color: var(--rsibox-amber-border);
+    background: var(--rsibox-amber-tint);
   }
   .status-failed {
-    color: var(--red);
-    border-color: color-mix(in srgb, var(--red) 40%, transparent);
-    background: color-mix(in srgb, var(--red) 12%, transparent);
+    color: var(--rsibox-cherry);
+    border-color: var(--rsibox-cherry-border);
+    background: var(--rsibox-cherry-tint);
   }
   .status-stopped {
     color: var(--muted);
+    background: var(--surface-subtle);
   }
 
+  /* Unified Metadata Pills & Resource Summary */
   .box-specs {
     display: flex;
     align-items: center;
@@ -591,42 +731,51 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
     font-size: 11px;
     color: var(--muted);
   }
-  .gpu-badge {
+  .meta-pill {
     display: inline-flex;
     align-items: center;
-    padding: 1px 6px;
-    border-radius: 3px;
-    font-size: 10.5px;
-    font-weight: 600;
-    background: var(--vscode-badge-background);
-    color: var(--vscode-badge-foreground);
-  }
-  .region-badge {
-    display: inline-flex;
-    align-items: center;
-    padding: 1px 5px;
-    border-radius: 3px;
+    gap: 4px;
+    height: 20px;
+    padding: 0 6px;
+    border-radius: var(--radius-sm);
     font-size: 10.5px;
     font-weight: 500;
+    line-height: 1;
     border: 1px solid var(--border);
+    background: var(--surface-subtle);
     color: var(--vscode-foreground);
-    background: var(--vscode-sideBar-background);
+    white-space: nowrap;
   }
-  .jupyter-badge {
-    display: inline-flex;
-    align-items: center;
-    padding: 1px 5px;
-    border-radius: 3px;
-    font-size: 10.5px;
-    font-weight: 500;
-    color: var(--blue);
-    border: 1px solid color-mix(in srgb, var(--blue) 40%, transparent);
-    background: color-mix(in srgb, var(--blue) 12%, transparent);
+  .meta-pill-gpu {
+    font-weight: 600;
   }
-  .spec-sep {
-    opacity: 0.45;
+  .meta-pill-gpu.active {
+    color: var(--rsibox-matcha);
+    border-color: var(--rsibox-matcha-border);
+    background: var(--rsibox-matcha-tint);
+  }
+  .meta-pill-region {
+    color: var(--muted);
+  }
+  .meta-pill-jupyter {
+    color: var(--rsibox-matcha);
+    border-color: var(--rsibox-matcha-border);
+    background: var(--rsibox-matcha-tint);
+  }
+  .pill-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: currentColor;
+    flex-shrink: 0;
+  }
+  .spec-summary {
+    font-size: 11px;
+    color: var(--muted);
+    line-height: 1.4;
   }
 
+  /* TTL Urgency Ramp */
   .ttl-block {
     display: flex;
     flex-direction: column;
@@ -640,8 +789,9 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
     font-variant-numeric: tabular-nums;
     color: var(--muted);
   }
-  .ttl-val.warn { color: var(--amber); font-weight: 600; }
-  .ttl-val.critical, .ttl-val.expired { color: var(--red); font-weight: 600; }
+  .ttl-val.normal { color: var(--vscode-foreground); font-weight: 500; }
+  .ttl-val.warn { color: var(--rsibox-amber); font-weight: 600; }
+  .ttl-val.critical, .ttl-val.expired { color: var(--rsibox-cherry); font-weight: 600; }
   .ttl-track {
     height: 3px;
     border-radius: 999px;
@@ -651,32 +801,59 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
   .ttl-bar {
     height: 100%;
     border-radius: 999px;
-    background: var(--blue);
-    transition: width 400ms linear;
+    background: var(--rsibox-matcha);
+    transition: width 400ms linear, background-color 200ms ease;
   }
-  .ttl-bar.warn { background: var(--amber); }
-  .ttl-bar.critical, .ttl-bar.expired { background: var(--red); }
+  .ttl-bar.warn { background: var(--rsibox-amber); }
+  .ttl-bar.critical, .ttl-bar.expired { background: var(--rsibox-cherry); }
 
+  /* De-noised Card Actions (outlined / subtle surface buttons) */
   .box-actions {
     display: flex;
     align-items: center;
     flex-wrap: wrap;
     gap: 5px;
+    padding-top: 1px;
   }
-  .box-actions .btn-primary {
+  .card-btn {
+    height: 26px;
+    padding: 0 9px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--surface-subtle);
+    color: var(--vscode-foreground);
+    font-size: 11.5px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    white-space: nowrap;
+  }
+  .card-btn:hover:not(:disabled) {
+    background: var(--surface-hover);
+    border-color: var(--border-strong);
+  }
+  .card-btn-accent {
     flex: 1 1 auto;
-    padding: 5px 8px;
-    white-space: nowrap;
+    font-weight: 600;
+    border-color: var(--rsibox-matcha-border);
+    background: var(--rsibox-matcha-tint);
+    color: var(--vscode-foreground);
   }
-  .box-actions .btn-secondary {
-    padding: 5px 8px;
-    white-space: nowrap;
+  .card-btn-accent:hover:not(:disabled) {
+    background: var(--rsibox-matcha-tint-hover);
+    border-color: var(--rsibox-matcha);
   }
-  .box-actions .btn-more {
-    width: 28px;
-    padding: 5px 0;
+  .card-btn-more {
+    width: 26px;
+    padding: 0;
     font-weight: 700;
     letter-spacing: 1px;
+    color: var(--muted);
+  }
+  .card-btn-more:hover:not(:disabled) {
+    color: var(--vscode-foreground);
   }
 
   .limits-note {
@@ -824,10 +1001,17 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
     }
     const pct = total ? Math.max(0, Math.min(100, (rem / total) * 100)) : null;
     let urgency = 'normal';
-    if (rem < 5 * 60000) urgency = 'critical';
-    else if (rem < 15 * 60000) urgency = 'warn';
+    if (rem < 15 * 60000) urgency = 'critical';
+    else if (rem < 60 * 60000) urgency = 'warn';
     return { text: formatDuration(rem) + ' left', pct, urgency };
   }
+
+  function shortBoxId(id) {
+    const s = String(id ?? '');
+    return s.length > 16 ? s.slice(0, 12) + '…' : s;
+  }
+
+  const COPY_ICON_SVG = '<svg class="copy-ico" width="11" height="11" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4 2a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V2zm2-1a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1V2a1 1 0 0 0-1-1H6z"/><path d="M2 5a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1v-1h1v1a2 2 0 0 1-2 2H2a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h1v1H2z"/></svg>';
 
   function formatMem(mb) {
     if (!mb || mb <= 0) return null;
@@ -1192,31 +1376,38 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
           '</div>'
         : '';
 
+      const shortId = shortBoxId(box.id);
+
       return (
         '<article class="box-card">' +
           '<div class="box-top">' +
             '<div class="box-identity">' +
               '<span class="box-name" title="' + esc(displayName) + '">' + esc(displayName) + '</span>' +
-              '<button class="box-id-btn" data-copy-id="' + esc(box.id) + '" title="Copy Box ID">' + esc(box.id) + '</button>' +
+              '<div class="box-meta-row">' +
+                '<button class="box-id-btn" data-copy-id="' + esc(box.id) + '" title="Copy Box ID: ' + esc(box.id) + '">' +
+                  '<span class="box-id-text">' + esc(shortId) + '</span>' +
+                  COPY_ICON_SVG +
+                '</button>' +
+              '</div>' +
             '</div>' +
             '<span class="status-pill ' + statusClass + '" title="' + esc(box.stateReason || box.state) + '">' +
               '<span class="dot ' + dotClass + '"></span>' + esc(box.state) +
             '</span>' +
           '</div>' +
           '<div class="box-specs">' +
-            (accLabel ? '<span class="gpu-badge">' + esc(accLabel) + '</span>' : '') +
-            (box.region ? '<span class="region-badge" title="Region">[' + esc(box.region) + ']</span>' : '') +
-            (hasJupyterTunnel ? '<span class="jupyter-badge" title="Jupyter ingress active on port 8888">Jupyter :8888</span>' : '') +
-            '<span>' + esc(specs.join(' · ')) + '</span>' +
+            (accLabel ? '<span class="meta-pill meta-pill-gpu' + (isRunning ? ' active' : '') + '">' + esc(accLabel) + '</span>' : '') +
+            (box.region ? '<span class="meta-pill meta-pill-region" title="Region">' + esc(box.region) + '</span>' : '') +
+            (hasJupyterTunnel ? '<span class="meta-pill meta-pill-jupyter" title="Jupyter ingress active on port 8888"><span class="pill-dot"></span>Jupyter :8888</span>' : '') +
+            (specs.length ? '<span class="spec-summary">' + esc(specs.join(' · ')) + '</span>' : '') +
           '</div>' +
           ttlHtml +
           '<div class="box-actions">' +
-            '<button class="btn-primary" data-desktop="' + esc(box.id) + '" ' + (!compat.ok || isConnecting ? 'disabled' : '') + ' title="' + esc(compat.ok ? 'Connect via Remote Tunnels in Desktop VS Code' : compat.reason) + '">' +
+            '<button class="card-btn card-btn-accent" data-desktop="' + esc(box.id) + '" ' + (!compat.ok || isConnecting ? 'disabled' : '') + ' title="' + esc(compat.ok ? 'Connect via Remote Tunnels in Desktop VS Code' : compat.reason) + '">' +
               (isConnecting ? 'Connecting…' : 'Desktop VS Code') +
             '</button>' +
-            '<button class="btn-secondary" data-jupyter="' + esc(box.id) + '" ' + (!isRunning || isConnecting ? 'disabled' : '') + ' title="' + esc(isRunning ? 'Attach Jupyter Kernel (.ipynb) — zero web redirect' : 'Box must be running to attach Jupyter') + '">Jupyter</button>' +
-            '<button class="btn-secondary" data-web="' + esc(box.id) + '" ' + (!compat.ok || isConnecting ? 'disabled' : '') + ' title="' + esc(compat.ok ? 'Open in vscode.dev in browser' : compat.reason) + '">Web</button>' +
-            '<button class="btn-secondary btn-more" data-more="' + esc(box.id) + '" title="More actions">···</button>' +
+            '<button class="card-btn" data-jupyter="' + esc(box.id) + '" ' + (!isRunning || isConnecting ? 'disabled' : '') + ' title="' + esc(isRunning ? 'Attach Jupyter Kernel (.ipynb) — zero web redirect' : 'Box must be running to attach Jupyter') + '">Jupyter</button>' +
+            '<button class="card-btn" data-web="' + esc(box.id) + '" ' + (!compat.ok || isConnecting ? 'disabled' : '') + ' title="' + esc(compat.ok ? 'Open in vscode.dev in browser' : compat.reason) + '">Web</button>' +
+            '<button class="card-btn card-btn-more" data-more="' + esc(box.id) + '" title="More actions">···</button>' +
           '</div>' +
         '</article>'
       );
@@ -1228,9 +1419,15 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
       btn.addEventListener('click', () => {
         const id = btn.dataset.copyId;
         vscode.postMessage({ type: 'copyText', text: id, label: 'Box ID' });
-        const orig = btn.textContent;
-        btn.textContent = 'Copied!';
-        setTimeout(() => { btn.textContent = orig; }, 1200);
+        const labelEl = btn.querySelector('.box-id-text');
+        if (!labelEl) return;
+        const orig = labelEl.textContent;
+        labelEl.textContent = 'Copied!';
+        btn.classList.add('copied');
+        setTimeout(() => {
+          labelEl.textContent = orig;
+          btn.classList.remove('copied');
+        }, 1200);
       });
     });
     mainBody.querySelectorAll('[data-desktop]').forEach((btn) => {
