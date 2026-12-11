@@ -1,11 +1,11 @@
 import * as path from 'node:path';
 import * as vscode from 'vscode';
-import { RsiboxCli, RsiboxCliError } from './cli';
 import {
   RsiboxControlCenterProvider,
   type ControlCenterState,
   type WebviewToExtensionMessage,
 } from './controlCenterView';
+import { JUPYTER_EXTENSION_ID, RsiboxJupyterServerProvider } from './jupyterServerProvider';
 import {
   buildRemoteTunnelUriString,
   formatAccelerator,
@@ -17,8 +17,12 @@ import {
   type PackageSetName,
   type RsiboxBox,
 } from './parsers';
-import { JUPYTER_EXTENSION_ID, RsiboxJupyterServerProvider } from './jupyterServerProvider';
+import { RsiboxClientError, RsiboxSdkClient } from './sdkClient';
 import { RsiboxStatusBar } from './statusBar';
+
+const SECRET_API_KEY = 'rsibox.apiKey';
+const STATE_ACTIVE_PROJECT = 'rsibox.activeProject';
+const RSIBOX_PORTAL_URL = 'https://rsibox.ai';
 
 const REMOTE_TUNNELS_EXTENSION_IDS = [
   'ms-vscode.remote-server',
@@ -30,10 +34,19 @@ export function activate(context: vscode.ExtensionContext): void {
   const log = (line: string) => output.appendLine(line);
 
   const getConfig = () => vscode.workspace.getConfiguration('rsibox');
-  const cli = new RsiboxCli(() => getConfig().get<string>('cliPath', 'rsibox'), log);
+  const client = new RsiboxSdkClient({
+    getApiUrl: () => getConfig().get<string>('apiUrl', ''),
+    getApiKey: async () => context.secrets.get(SECRET_API_KEY),
+    getProject: () => context.globalState.get<string>(STATE_ACTIVE_PROJECT),
+    setProject: async (slug) => {
+      await context.globalState.update(STATE_ACTIVE_PROJECT, slug);
+    },
+    log,
+  });
+
   const statusBar = new RsiboxStatusBar();
   const jupyterProvider = new RsiboxJupyterServerProvider({
-    cli,
+    client,
     vscode,
     log,
     getOffers: () => state.offers,
@@ -43,8 +56,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
   let state: ControlCenterState = {
     status: 'loading',
-    cliBinary: cli.getActiveBinary(),
-    currentProject: '',
+    currentProject: context.globalState.get<string>(STATE_ACTIVE_PROJECT) ?? '',
     projects: [],
     offers: null,
     boxes: [],
@@ -57,7 +69,6 @@ export function activate(context: vscode.ExtensionContext): void {
 
   let pollTimer: NodeJS.Timeout | undefined;
   let refreshInFlight: Promise<void> | null = null;
-  let loginTerminal: vscode.Terminal | undefined;
 
   const updateState = (patch: Partial<ControlCenterState>) => {
     state = { ...state, ...patch };
@@ -81,7 +92,10 @@ export function activate(context: vscode.ExtensionContext): void {
     if (!provider.isVisible || state.status !== 'ready') {
       return;
     }
-    const intervalSec = Math.max(5, Math.min(300, getConfig().get<number>('refreshIntervalSeconds', 15)));
+    const intervalSec = Math.max(
+      5,
+      Math.min(300, getConfig().get<number>('refreshIntervalSeconds', 15)),
+    );
     pollTimer = setInterval(() => {
       if (provider.isVisible && state.status === 'ready' && !state.refreshing) {
         void refreshAll({ silent: true });
@@ -94,32 +108,53 @@ export function activate(context: vscode.ExtensionContext): void {
       return refreshInFlight;
     }
     const run = async () => {
+      if (state.status !== 'ready') {
+        client.resetClient();
+      }
       updateState({ refreshing: true, ...(options?.silent ? {} : { errorMessage: undefined }) });
       try {
         const [projects, boxes] = await Promise.all([
-          cli.listProjects(),
-          cli.listBoxes(),
+          client.listProjects(),
+          client.listBoxes(),
         ]);
 
+        let currentProject =
+          context.globalState.get<string>(STATE_ACTIVE_PROJECT) ?? state.currentProject;
+        if (currentProject && projects.length > 0 && !projects.some((p) => p.slug === currentProject)) {
+          currentProject = '';
+          await context.globalState.update(STATE_ACTIVE_PROJECT, undefined);
+          client.resetClient();
+        }
+        if (!currentProject && projects.length > 0) {
+          currentProject = projects.find((p) => p.slug === 'default')?.slug ?? projects[0].slug;
+        }
+
         let offers = state.offers;
-        let currentProject = state.currentProject;
         try {
-          offers = await cli.getProjectOffers();
+          offers = await client.getProjectOffers(currentProject || undefined);
           if (offers.project) {
             currentProject = offers.project;
           }
         } catch (offersErr) {
-          log(`[warn] could not fetch project offers: ${offersErr instanceof Error ? offersErr.message : String(offersErr)}`);
+          log(
+            `[warn] could not fetch project offers: ${offersErr instanceof Error ? offersErr.message : String(offersErr)}`,
+          );
         }
 
-        if (!currentProject && projects.length > 0) {
-          currentProject = projects.find((p) => p.slug === 'default')?.slug ?? projects[0].slug;
+        let accountLabel = state.accountLabel;
+        if (!accountLabel || !options?.silent) {
+          try {
+            const me = await client.getMe();
+            accountLabel = me.user?.email || me.organization?.name || undefined;
+          } catch {
+            // Non-fatal; keep existing label if /v1/me is temporarily unavailable
+          }
         }
 
         updateState({
           status: 'ready',
           errorMessage: undefined,
-          cliBinary: cli.getActiveBinary(),
+          accountLabel,
           projects,
           currentProject,
           offers,
@@ -134,24 +169,13 @@ export function activate(context: vscode.ExtensionContext): void {
         }
         startPollingIfNeeded();
       } catch (err) {
-        if (err instanceof RsiboxCliError) {
-          if (err.kind === 'NOT_INSTALLED') {
-            stopPolling();
-            updateState({
-              status: 'not_installed',
-              errorMessage: err.message,
-              boxes: [],
-              projects: [],
-              offers: null,
-              refreshing: false,
-            });
-            return;
-          }
+        if (err instanceof RsiboxClientError) {
           if (err.kind === 'NOT_AUTHENTICATED') {
             stopPolling();
             updateState({
               status: 'not_authenticated',
               errorMessage: err.message,
+              accountLabel: undefined,
               boxes: [],
               projects: [],
               offers: null,
@@ -214,7 +238,11 @@ export function activate(context: vscode.ExtensionContext): void {
     return picked?.box;
   };
 
-  const resolveBoxById = async (boxId?: string, prompt = 'Select a Box', onlyActive = false): Promise<RsiboxBox | undefined> => {
+  const resolveBoxById = async (
+    boxId?: string,
+    prompt = 'Select a Box',
+    onlyActive = false,
+  ): Promise<RsiboxBox | undefined> => {
     if (boxId) {
       const found = state.boxes.find((b) => b.id === boxId);
       if (found) {
@@ -225,39 +253,76 @@ export function activate(context: vscode.ExtensionContext): void {
   };
 
   const handleLogin = async (): Promise<void> => {
-    const bin = cli.getActiveBinary();
-    const terminal = vscode.window.createTerminal({
-      name: 'RSIBox Login',
+    const rawKey = await vscode.window.showInputBox({
+      title: 'Sign in to RSIBox',
+      prompt: 'Enter your RSIBox API key (stored securely in VS Code SecretStorage).',
+      placeHolder: 'rsibox_...',
+      password: true,
+      ignoreFocusOut: true,
+      validateInput: (val) => (val.trim() ? null : 'API key is required'),
     });
-    loginTerminal = terminal;
-    terminal.show(true);
-    terminal.sendText(`${bin} login`, true);
-    const action = await vscode.window.showInformationMessage(
-      'Complete sign-in in the RSIBox Login terminal, then click Refresh.',
-      'Refresh',
-    );
-    if (action === 'Refresh') {
-      void refreshAll();
+    if (!rawKey) {
+      return;
+    }
+    const apiKey = rawKey.trim();
+    try {
+      const me = await vscode.window.withProgress(
+        {
+          location: vscode.ProgressLocation.Notification,
+          title: 'Verifying RSIBox API key…',
+        },
+        () => client.verifyApiKey(apiKey),
+      );
+      await context.secrets.store(SECRET_API_KEY, apiKey);
+      client.resetClient();
+      jupyterProvider.invalidateAll();
+      await refreshAll();
+      const who = me.user?.email || me.organization?.name || 'RSIBox';
+      void vscode.window.showInformationMessage(`Signed in to RSIBox as ${who}.`);
+    } catch (err) {
+      const choice = await vscode.window.showErrorMessage(
+        `RSIBox sign-in failed: ${err instanceof Error ? err.message : String(err)}`,
+        'Try Again',
+      );
+      if (choice === 'Try Again') {
+        void handleLogin();
+      }
     }
   };
 
   const handleLogout = async (): Promise<void> => {
     const confirm = await vscode.window.showWarningMessage(
-      'Sign out of your saved RSIBox browser session?',
+      'Sign out of RSIBox? This clears your saved API key and project selection in VS Code.',
       { modal: true },
       'Sign Out',
     );
     if (confirm !== 'Sign Out') {
       return;
     }
-    try {
-      const msg = await cli.logout();
-      void vscode.window.showInformationMessage(msg || 'Signed out of RSIBox.');
-    } catch (err) {
-      void vscode.window.showErrorMessage(err instanceof Error ? err.message : String(err));
-    }
+    const hadStoredKey = Boolean(await context.secrets.get(SECRET_API_KEY));
+    await context.secrets.delete(SECRET_API_KEY);
+    await context.globalState.update(STATE_ACTIVE_PROJECT, undefined);
+    client.resetClient();
     jupyterProvider.invalidateAll();
+    updateState({ currentProject: '', accountLabel: undefined });
     await refreshAll();
+
+    const latestStatus: ControlCenterState['status'] = state.status;
+    if (latestStatus === 'ready') {
+      if (process.env.RSIBOX_API_KEY) {
+        void vscode.window.showInformationMessage(
+          'Cleared saved VS Code API key. RSIBOX_API_KEY is still set in your environment.',
+        );
+      } else {
+        void vscode.window.showInformationMessage(
+          hadStoredKey
+            ? 'Cleared saved VS Code API key. A saved CLI session (~/.config/rsibox) is still active.'
+            : 'Using a saved CLI session (~/.config/rsibox). Run "rsibox logout" in a terminal to revoke it.',
+        );
+      }
+    } else {
+      void vscode.window.showInformationMessage('Signed out of RSIBox.');
+    }
   };
 
   const handleSwitchProject = async (): Promise<void> => {
@@ -284,7 +349,7 @@ export function activate(context: vscode.ExtensionContext): void {
       return;
     }
     try {
-      await cli.useProject(picked.slug);
+      await client.useProject(picked.slug);
       jupyterProvider.invalidateAll();
       updateState({ currentProject: picked.slug });
       await refreshAll();
@@ -312,7 +377,7 @@ export function activate(context: vscode.ExtensionContext): void {
         },
         async (progress, token) => {
           token.onCancellationRequested(() => ac.abort());
-          await cli.createBox(
+          await client.createBox(
             input,
             (line) => {
               progress.report({ message: line });
@@ -326,7 +391,10 @@ export function activate(context: vscode.ExtensionContext): void {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       if (!ac.signal.aborted) {
-        const act = await vscode.window.showErrorMessage(`Create Box failed: ${message}`, 'View Output');
+        const act = await vscode.window.showErrorMessage(
+          `Create Box failed: ${message}`,
+          'View Output',
+        );
         if (act === 'View Output') {
           output.show(true);
         }
@@ -357,7 +425,9 @@ export function activate(context: vscode.ExtensionContext): void {
   const connectBox = async (boxId: string | undefined, mode: 'desktop' | 'web'): Promise<void> => {
     const box = await resolveBoxById(
       boxId,
-      mode === 'desktop' ? 'Select a Box to open in Desktop VS Code' : 'Select a Box to open in VS Code Web',
+      mode === 'desktop'
+        ? 'Select a Box to open in Desktop VS Code'
+        : 'Select a Box to open in VS Code Web',
       true,
     );
     if (!box) {
@@ -365,7 +435,9 @@ export function activate(context: vscode.ExtensionContext): void {
     }
     const compat = isBoxCodeCompatible(box);
     if (!compat.ok) {
-      void vscode.window.showWarningMessage(compat.reason ?? 'This Box cannot be opened with VS Code.');
+      void vscode.window.showWarningMessage(
+        compat.reason ?? 'This Box cannot be opened with VS Code.',
+      );
       return;
     }
 
@@ -382,7 +454,7 @@ export function activate(context: vscode.ExtensionContext): void {
         },
         async (progress, token) => {
           token.onCancellationRequested(() => ac.abort());
-          return cli.openCodeTunnel(box.id, {
+          return client.openCodeTunnel(box.id, {
             signal: ac.signal,
             onLine: (line) => progress.report({ message: line }),
             onDeviceAuth: notifyDeviceAuth,
@@ -407,7 +479,10 @@ export function activate(context: vscode.ExtensionContext): void {
           'Copy URL',
         );
         if (choice === 'Install Remote - Tunnels') {
-          await vscode.commands.executeCommand('workbench.extensions.installExtension', 'ms-vscode.remote-server');
+          await vscode.commands.executeCommand(
+            'workbench.extensions.installExtension',
+            'ms-vscode.remote-server',
+          );
           void vscode.window.showInformationMessage(
             'Remote - Tunnels installed. Click "Desktop VS Code" again to connect.',
           );
@@ -419,13 +494,20 @@ export function activate(context: vscode.ExtensionContext): void {
         return;
       }
 
-      const workspacePath = getConfig().get<string>('defaultWorkspacePath', '/root/workspace').trim() || '/root/workspace';
+      const workspacePath =
+        getConfig().get<string>('defaultWorkspacePath', '/root/workspace').trim() ||
+        '/root/workspace';
       const remoteUri = vscode.Uri.parse(buildRemoteTunnelUriString(link.tunnelName, workspacePath));
-      await vscode.commands.executeCommand('vscode.openFolder', remoteUri, { forceNewWindow: true });
+      await vscode.commands.executeCommand('vscode.openFolder', remoteUri, {
+        forceNewWindow: true,
+      });
     } catch (err) {
       if (!ac.signal.aborted) {
         const message = err instanceof Error ? err.message : String(err);
-        const choice = await vscode.window.showErrorMessage(`VS Code connection failed: ${message}`, 'View Output');
+        const choice = await vscode.window.showErrorMessage(
+          `VS Code connection failed: ${message}`,
+          'View Output',
+        );
         if (choice === 'View Output') {
           output.show(true);
         }
@@ -438,7 +520,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const handleExecCommand = async (box: RsiboxBox): Promise<void> => {
     const command = await vscode.window.showInputBox({
       title: `Run Command in ${box.name || box.id.slice(0, 12)}`,
-      prompt: 'Enter shell command to execute via rsibox box exec',
+      prompt: 'Enter shell command to execute inside the Box',
       placeHolder: 'nvidia-smi',
     });
     if (!command || !command.trim()) {
@@ -455,7 +537,7 @@ export function activate(context: vscode.ExtensionContext): void {
         },
         async (_progress, token) => {
           token.onCancellationRequested(() => ac.abort());
-          await cli.execCommand(box.id, command.trim(), undefined, ac.signal);
+          await client.execCommand(box.id, command.trim(), undefined, ac.signal);
         },
       );
     } catch (err) {
@@ -501,7 +583,7 @@ export function activate(context: vscode.ExtensionContext): void {
         },
         async (_progress, token) => {
           token.onCancellationRequested(() => ac.abort());
-          await cli.installPackageSet(box.id, picked.value, undefined, ac.signal);
+          await client.installPackageSet(box.id, picked.value, undefined, ac.signal);
         },
       );
       void vscode.window.showInformationMessage(`Installed "${picked.value}" package set.`);
@@ -538,17 +620,26 @@ export function activate(context: vscode.ExtensionContext): void {
     if (!remotePath || !remotePath.trim()) {
       return;
     }
+    const ac = new AbortController();
     try {
       const res = await vscode.window.withProgress(
         {
           location: vscode.ProgressLocation.Notification,
           title: `Uploading ${path.basename(localPath)}…`,
+          cancellable: true,
         },
-        () => cli.uploadFile(box.id, localPath, remotePath.trim()),
+        (_progress, token) => {
+          token.onCancellationRequested(() => ac.abort());
+          return client.uploadFile(box.id, localPath, remotePath.trim(), undefined, ac.signal);
+        },
       );
       void vscode.window.showInformationMessage(res || `Uploaded to ${remotePath.trim()}`);
     } catch (err) {
-      void vscode.window.showErrorMessage(`Upload failed: ${err instanceof Error ? err.message : String(err)}`);
+      if (!ac.signal.aborted) {
+        void vscode.window.showErrorMessage(
+          `Upload failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
     }
   };
 
@@ -567,29 +658,40 @@ export function activate(context: vscode.ExtensionContext): void {
     }
     const defaultFileName = path.posix.basename(remotePath.trim()) || 'download';
     const saveUri = await vscode.window.showSaveDialog({
-      defaultUri: vscode.Uri.file(path.join(vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '', defaultFileName)),
+      defaultUri: vscode.Uri.file(
+        path.join(vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '', defaultFileName),
+      ),
       saveLabel: 'Download Here',
     });
     if (!saveUri) {
       return;
     }
+    const ac = new AbortController();
     try {
       const res = await vscode.window.withProgress(
         {
           location: vscode.ProgressLocation.Notification,
           title: `Downloading ${defaultFileName}…`,
+          cancellable: true,
         },
-        () => cli.downloadFile(box.id, remotePath.trim(), saveUri.fsPath),
+        (_progress, token) => {
+          token.onCancellationRequested(() => ac.abort());
+          return client.downloadFile(box.id, remotePath.trim(), saveUri.fsPath, undefined, ac.signal);
+        },
       );
       void vscode.window.showInformationMessage(res || `Downloaded to ${saveUri.fsPath}`);
     } catch (err) {
-      void vscode.window.showErrorMessage(`Download failed: ${err instanceof Error ? err.message : String(err)}`);
+      if (!ac.signal.aborted) {
+        void vscode.window.showErrorMessage(
+          `Download failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
     }
   };
 
   const handleViewEvents = async (box: RsiboxBox): Promise<void> => {
     try {
-      const history = await cli.getBoxEvents(box.id);
+      const history = await client.getBoxEvents(box.id);
       const now = Date.now();
       const lines = [
         `Lifecycle events for ${box.name || box.id} (${box.id})`,
@@ -599,9 +701,12 @@ export function activate(context: vscode.ExtensionContext): void {
         '----------------------------------------------------------------------',
         ...history.items.map((ev, idx) => {
           const ts = new Date(ev.tsMs).toISOString();
-          const nextTs = idx + 1 < history.items.length
-            ? history.items[idx + 1].tsMs
-            : (ev.state !== 'terminated' && ev.state !== 'failed' ? now : ev.tsMs);
+          const nextTs =
+            idx + 1 < history.items.length
+              ? history.items[idx + 1].tsMs
+              : ev.state !== 'terminated' && ev.state !== 'failed'
+                ? now
+                : ev.tsMs;
           const dur = nextTs > ev.tsMs ? formatDurationMs(nextTs - ev.tsMs) : '-';
           const reason = ev.reason || ev.reasonCode || '-';
           return `${ts.padEnd(26)} ${ev.state.padEnd(14)} ${dur.padEnd(11)} ${reason}`;
@@ -614,20 +719,24 @@ export function activate(context: vscode.ExtensionContext): void {
       });
       await vscode.window.showTextDocument(doc, { preview: true });
     } catch (err) {
-      void vscode.window.showErrorMessage(`Could not load events: ${err instanceof Error ? err.message : String(err)}`);
+      void vscode.window.showErrorMessage(
+        `Could not load events: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   };
 
   const handleInspectJson = async (box: RsiboxBox): Promise<void> => {
     try {
-      const raw = await cli.getBoxRaw(box.id);
+      const raw = await client.getBoxRaw(box.id);
       const doc = await vscode.workspace.openTextDocument({
         content: raw,
         language: 'json',
       });
       await vscode.window.showTextDocument(doc, { preview: true });
     } catch (err) {
-      void vscode.window.showErrorMessage(`Could not fetch Box JSON: ${err instanceof Error ? err.message : String(err)}`);
+      void vscode.window.showErrorMessage(
+        `Could not fetch Box JSON: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   };
 
@@ -651,13 +760,15 @@ export function activate(context: vscode.ExtensionContext): void {
           location: vscode.ProgressLocation.Notification,
           title: `Stopping ${box.name || box.id.slice(0, 12)}…`,
         },
-        () => cli.stopBox(box.id),
+        () => client.stopBox(box.id),
       );
       jupyterProvider.invalidateBox(box.id);
       void vscode.window.showInformationMessage(result || `Stopped ${box.id}`);
       await refreshAll();
     } catch (err) {
-      void vscode.window.showErrorMessage(`Stop failed: ${err instanceof Error ? err.message : String(err)}`);
+      void vscode.window.showErrorMessage(
+        `Stop failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   };
 
@@ -681,25 +792,53 @@ export function activate(context: vscode.ExtensionContext): void {
     if (box.state === 'running') {
       items.push({
         label: '$(notebook) Attach Jupyter Kernel',
-        description: 'Connect local .ipynb via rsibox jupyter',
+        description: 'Connect local .ipynb over RSIBox Jupyter ingress',
         action: 'jupyter',
       });
     }
     if (active) {
       items.push(
-        { label: '$(terminal) Run Command (box exec)', description: 'Stream output to RSIBox channel', action: 'exec' },
-        { label: '$(package) Install Package Set', description: 'accelerator or docker', action: 'pkg' },
-        { label: '$(cloud-upload) Upload File', description: 'Upload a local file into the Box', action: 'upload' },
-        { label: '$(cloud-download) Download File', description: 'Download a file from the Box', action: 'download' },
+        {
+          label: '$(terminal) Run Command',
+          description: 'Stream output to RSIBox output channel',
+          action: 'exec',
+        },
+        {
+          label: '$(package) Install Package Set',
+          description: 'accelerator or docker',
+          action: 'pkg',
+        },
+        {
+          label: '$(cloud-upload) Upload File',
+          description: 'Upload a local file into the Box (Direct-First)',
+          action: 'upload',
+        },
+        {
+          label: '$(cloud-download) Download File',
+          description: 'Download a file from the Box (Direct-First)',
+          action: 'download',
+        },
       );
     }
     items.push(
-      { label: '$(history) View Lifecycle Events', description: 'box events --json', action: 'events' },
-      { label: '$(json) Inspect JSON', description: 'box get', action: 'json' },
+      {
+        label: '$(history) View Lifecycle Events',
+        description: 'Inspect sandbox state transitions',
+        action: 'events',
+      },
+      {
+        label: '$(json) Inspect JSON',
+        description: 'View full sandbox API record',
+        action: 'json',
+      },
       { label: '$(copy) Copy Box ID', description: box.id, action: 'copy' },
     );
     if (active) {
-      items.push({ label: '$(debug-stop) Stop Box', description: 'Terminate this Box', action: 'stop' });
+      items.push({
+        label: '$(debug-stop) Stop Box',
+        description: 'Terminate this Box',
+        action: 'stop',
+      });
     }
 
     const picked = await vscode.window.showQuickPick(items, {
@@ -752,6 +891,9 @@ export function activate(context: vscode.ExtensionContext): void {
       case 'login':
         void handleLogin();
         break;
+      case 'openPortal':
+        void vscode.env.openExternal(vscode.Uri.parse(RSIBOX_PORTAL_URL));
+        break;
       case 'switchProject':
         void handleSwitchProject();
         break;
@@ -763,7 +905,7 @@ export function activate(context: vscode.ExtensionContext): void {
         });
         break;
       case 'openSettings':
-        void vscode.commands.executeCommand('workbench.action.openSettings', 'rsibox.cliPath');
+        void vscode.commands.executeCommand('workbench.action.openSettings', 'rsibox');
         break;
       case 'showOutput':
         output.show(true);
@@ -822,18 +964,19 @@ export function activate(context: vscode.ExtensionContext): void {
       maybeRegisterJupyter();
     }),
     vscode.workspace.onDidChangeConfiguration((e) => {
-      if (e.affectsConfiguration('rsibox.cliPath')) {
-        cli.resetBinaryCache();
+      if (e.affectsConfiguration('rsibox.apiUrl')) {
+        client.resetClient();
         jupyterProvider.invalidateAll();
         void refreshAll();
       } else if (e.affectsConfiguration('rsibox.refreshIntervalSeconds')) {
         startPollingIfNeeded();
       }
     }),
-    vscode.window.onDidCloseTerminal((term) => {
-      if (term === loginTerminal) {
-        loginTerminal = undefined;
-        void refreshAll();
+    context.secrets.onDidChange((e) => {
+      if (e.key === SECRET_API_KEY) {
+        client.resetClient();
+        jupyterProvider.invalidateAll();
+        void refreshAll({ silent: true });
       }
     }),
     vscode.commands.registerCommand('rsibox.refresh', () => refreshAll()),
@@ -844,13 +987,25 @@ export function activate(context: vscode.ExtensionContext): void {
       await vscode.commands.executeCommand('workbench.view.extension.rsibox');
       provider.openCreatePanel();
     }),
-    vscode.commands.registerCommand('rsibox.openDesktop', (boxId?: string) => connectBox(boxId, 'desktop')),
-    vscode.commands.registerCommand('rsibox.openWeb', (boxId?: string) => connectBox(boxId, 'web')),
-    vscode.commands.registerCommand('rsibox.connectJupyter', (boxId?: string) => handleConnectJupyter(boxId)),
+    vscode.commands.registerCommand('rsibox.openDesktop', (boxId?: string) =>
+      connectBox(boxId, 'desktop'),
+    ),
+    vscode.commands.registerCommand('rsibox.openWeb', (boxId?: string) =>
+      connectBox(boxId, 'web'),
+    ),
+    vscode.commands.registerCommand('rsibox.connectJupyter', (boxId?: string) =>
+      handleConnectJupyter(boxId),
+    ),
     vscode.commands.registerCommand('rsibox.stopBox', (boxId?: string) => handleStopBox(boxId)),
-    vscode.commands.registerCommand('rsibox.installPackageSet', (boxId?: string) => handleInstallPackageSet(boxId)),
-    vscode.commands.registerCommand('rsibox.uploadFile', (boxId?: string) => handleUploadFile(boxId)),
-    vscode.commands.registerCommand('rsibox.downloadFile', (boxId?: string) => handleDownloadFile(boxId)),
+    vscode.commands.registerCommand('rsibox.installPackageSet', (boxId?: string) =>
+      handleInstallPackageSet(boxId),
+    ),
+    vscode.commands.registerCommand('rsibox.uploadFile', (boxId?: string) =>
+      handleUploadFile(boxId),
+    ),
+    vscode.commands.registerCommand('rsibox.downloadFile', (boxId?: string) =>
+      handleDownloadFile(boxId),
+    ),
     vscode.commands.registerCommand('rsibox.showOutput', () => output.show(true)),
     { dispose: stopPolling },
   );

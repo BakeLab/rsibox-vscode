@@ -38,12 +38,12 @@ export interface JupyterServerCollection extends vscode.Disposable {
 export interface JupyterExtensionApi {
   createJupyterServerCollection(id: string, label: string, serverProvider: JupyterServerProvider): JupyterServerCollection;
 }
-export interface JupyterCliClient {
+export interface JupyterSdkClient {
   listBoxes(): Promise<RsiboxBox[]>;
   startJupyter(boxId?: string, opts?: JupyterStartOptions, callbacks?: { onLine?: (line: string) => void; signal?: AbortSignal }): Promise<JupyterConnectionInfo>;
 }
 export interface RsiboxJupyterProviderOptions {
-  cli: JupyterCliClient;
+  client: JupyterSdkClient;
   vscode: typeof vscode;
   log?: (line: string) => void;
   getOffers?: () => RsiboxProjectOffers | null;
@@ -114,7 +114,7 @@ export class RsiboxJupyterServerProvider
   async provideJupyterServers(token: vscode.CancellationToken): Promise<JupyterServer[]> {
     if (token.isCancellationRequested) return [];
     let boxes: RsiboxBox[];
-    try { boxes = await this.opts.cli.listBoxes(); } catch (err) {
+    try { boxes = await this.opts.client.listBoxes(); } catch (err) {
       this.opts.log?.(`[jupyter] Failed to list boxes: ${err instanceof Error ? err.message : String(err)}`);
       return [];
     }
@@ -242,7 +242,7 @@ export class RsiboxJupyterServerProvider
       const link = (t?: vscode.CancellationToken) => (t?.isCancellationRequested ? (ac.abort(), undefined) : t?.onCancellationRequested(() => ac.abort()));
       const subs = [link(progressToken), link(outerToken)];
       try {
-        return await this.opts.cli.startJupyter(boxId, opts, { signal: ac.signal, onLine: (message) => progress.report({ message }) });
+        return await this.opts.client.startJupyter(boxId, opts, { signal: ac.signal, onLine: (message) => progress.report({ message }) });
       } catch (err) {
         if (ac.signal.aborted || outerToken?.isCancellationRequested || progressToken.isCancellationRequested) throw new vs.CancellationError();
         throw err;

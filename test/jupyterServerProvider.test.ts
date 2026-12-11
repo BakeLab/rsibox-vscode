@@ -7,7 +7,7 @@ import {
   RSIBOX_JUPYTER_COLLECTION_ID,
   RSIBOX_JUPYTER_COLLECTION_LABEL,
   RsiboxJupyterServerProvider,
-  type JupyterCliClient,
+  type JupyterSdkClient,
   type JupyterExtensionApi,
   type JupyterServerCollection,
 } from '../src/jupyterServerProvider';
@@ -83,11 +83,11 @@ describe('RsiboxJupyterServerProvider', () => {
       makeBox({ id: 'sb_b200', name: 'train-b200', region: 'eu-central-1', accelerator: { model: 'b200', count: 2 }, createdMs: 2000 }),
       makeBox({ id: 'sb_h100', name: 'nb-h100', region: 'us-west-2', accelerator: { model: 'h100', count: 1 }, tunnels: [{ port: 8888 }], createdMs: 1000 }),
     ];
-    const cli: JupyterCliClient = {
+    const client: JupyterSdkClient = {
       listBoxes: async () => boxes,
       startJupyter: async (id) => makeInfo(id ?? 'sb_h100', 'tok_ephemeral'),
     };
-    const provider = new RsiboxJupyterServerProvider({ cli, vscode: makeFakeVscode().vs });
+    const provider = new RsiboxJupyterServerProvider({ client, vscode: makeFakeVscode().vs });
 
     const servers = await provider.provideJupyterServers(TOKEN);
     assert.deepEqual(servers, [
@@ -107,7 +107,7 @@ describe('RsiboxJupyterServerProvider', () => {
     const calls: Array<{ boxId?: string; opts?: JupyterStartOptions }> = [];
     const logs: string[] = [];
     let seq = 0;
-    const cli: JupyterCliClient = {
+    const client: JupyterSdkClient = {
       listBoxes: async () => [makeBox({ id: 'sb_1', name: 'train-1' })],
       startJupyter: async (boxId, opts) => {
         seq += 1;
@@ -116,7 +116,7 @@ describe('RsiboxJupyterServerProvider', () => {
       },
     };
     const { vs, getFireCount } = makeFakeVscode();
-    const provider = new RsiboxJupyterServerProvider({ cli, vscode: vs, log: (l) => logs.push(l) });
+    const provider = new RsiboxJupyterServerProvider({ client, vscode: vs, log: (l) => logs.push(l) });
     const req = { id: 'sb_1', label: 'train-1 (H100 ×1)' };
 
     const first = await provider.resolveJupyterServer(req, TOKEN);
@@ -161,7 +161,7 @@ describe('RsiboxJupyterServerProvider', () => {
       input: 'exp-h100',
     });
     const provider = new RsiboxJupyterServerProvider({
-      cli: {
+      client: {
         listBoxes: async () => [],
         startJupyter: async (boxId, opts) => {
           calls.push({ boxId, opts });
@@ -194,11 +194,11 @@ describe('RsiboxJupyterServerProvider', () => {
   });
 
   it('degrades cleanly when ms-toolsai.jupyter is absent and opens notebook.selectKernel when installed', async () => {
-    const cli: JupyterCliClient = { listBoxes: async () => [], startJupyter: async (id) => makeInfo(id ?? 'sb_1', 'tok_1') };
+    const client: JupyterSdkClient = { listBoxes: async () => [], startJupyter: async (id) => makeInfo(id ?? 'sb_1', 'tok_1') };
 
     // Missing extension -> warning + install command
     const missing = makeFakeVscode({ warningChoice: 'Install Jupyter Extension' });
-    const pMissing = new RsiboxJupyterServerProvider({ cli, vscode: missing.vs });
+    const pMissing = new RsiboxJupyterServerProvider({ client, vscode: missing.vs });
     assert.equal(await pMissing.registerIfAvailable(), false);
     await pMissing.connectJupyter();
     assert.match(missing.warnings[0], /ms-toolsai\.jupyter/);
@@ -206,12 +206,12 @@ describe('RsiboxJupyterServerProvider', () => {
 
     // Extension without API -> registerIfAvailable returns false
     const badApi = makeFakeVscode({ ext: { isActive: true, exports: {}, activate: async () => ({}) } });
-    assert.equal(await new RsiboxJupyterServerProvider({ cli, vscode: badApi.vs }).registerIfAvailable(), false);
+    assert.equal(await new RsiboxJupyterServerProvider({ client, vscode: badApi.vs }).registerIfAvailable(), false);
 
     // Installed + active notebook -> warms box & opens native kernel picker
     const api: JupyterExtensionApi = { createJupyterServerCollection: (id, label) => ({ id, label, dispose: () => undefined }) };
     const installed = makeFakeVscode({ ext: { isActive: true, exports: api, activate: async () => api }, activeNotebook: true });
-    const pReady = new RsiboxJupyterServerProvider({ cli, vscode: installed.vs });
+    const pReady = new RsiboxJupyterServerProvider({ client, vscode: installed.vs });
     await pReady.connectJupyter(makeBox({ id: 'sb_1', name: 'gpu-1' }));
     assert.equal(pReady.isRegistered, true);
     assert.deepEqual(installed.executed, [{ command: 'notebook.selectKernel', args: [] }]);

@@ -121,17 +121,17 @@
       },
       {
         "command": "rsibox.showOutput",
-        "title": "Show CLI Output",
+        "title": "Show Output",
         "category": "RSIBox"
       }
     ],
     "configuration": {
       "title": "RSIBox",
       "properties": {
-        "rsibox.cliPath": {
+        "rsibox.apiUrl": {
           "type": "string",
-          "default": "rsibox",
-          "description": "Path to the rsibox CLI binary. Automatically falls back to 'rsi' if 'rsibox' is not found on PATH."
+          "default": "",
+          "description": "Optional RSIBox API origin override (defaults to RSIBOX_API_URL or https://rsibox.ai)."
         },
         "rsibox.refreshIntervalSeconds": {
           "type": "number",
@@ -143,7 +143,7 @@
         "rsibox.defaultWorkspacePath": {
           "type": "string",
           "default": "/root/workspace",
-          "description": "Default remote folder path opened inside Desktop VS Code when connecting to a Box."
+          "description": "Default remote folder path opened inside Desktop VS Code and used as the Jupyter server workspace."
         }
       }
     }
@@ -153,7 +153,7 @@
     "typecheck": "tsc --noEmit",
     "build": "node esbuild.mjs",
     "watch": "node esbuild.mjs --watch",
-    "test": "tsc -p tsconfig.test.json && node --test dist-test/test/*.test.js",
+    "test": "node esbuild.mjs --tests && node --test dist-test/*.test.js",
     "package": "npx @vscode/vsce package --no-dependencies",
     "vscode:prepublish": "npm run build"
   },

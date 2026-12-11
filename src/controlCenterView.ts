@@ -5,14 +5,13 @@ import type { CreateBoxInput, RsiboxBox, RsiboxProject, RsiboxProjectOffers } fr
 export type ControlCenterStatus =
   | 'loading'
   | 'ready'
-  | 'not_installed'
   | 'not_authenticated'
   | 'error';
 
 export interface ControlCenterState {
   status: ControlCenterStatus;
   errorMessage?: string;
-  cliBinary: string;
+  accountLabel?: string;
   currentProject: string;
   projects: RsiboxProject[];
   offers: RsiboxProjectOffers | null;
@@ -28,6 +27,7 @@ export type WebviewToExtensionMessage =
   | { type: 'ready' }
   | { type: 'refresh' }
   | { type: 'login' }
+  | { type: 'openPortal' }
   | { type: 'switchProject' }
   | { type: 'copyText'; text: string; label?: string }
   | { type: 'openSettings' }
@@ -867,8 +867,6 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
 
     if (appState.status === 'loading') {
       liveStatus.innerHTML = '<span class="dot dot-amber"></span><span>Loading…</span>';
-    } else if (appState.status === 'not_installed') {
-      liveStatus.innerHTML = '<span class="dot dot-red"></span><span>CLI not found</span>';
     } else if (appState.status === 'not_authenticated') {
       liveStatus.innerHTML = '<span class="dot dot-amber"></span><span>Signed out</span>';
     } else if (appState.status === 'error' && totalCount === 0) {
@@ -889,7 +887,7 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
     if (appState.status === 'error' && appState.errorMessage) {
       errorBanner.style.display = 'flex';
       errorBanner.innerHTML =
-        '<div class="banner-title">CLI Error</div>' +
+        '<div class="banner-title">RSIBox Error</div>' +
         '<div class="banner-text">' + esc(appState.errorMessage) + '</div>' +
         '<div class="banner-actions">' +
           '<button class="btn-secondary" data-act="retry">Retry</button>' +
@@ -1102,29 +1100,7 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
     if (!appState) return;
 
     if (appState.status === 'loading') {
-      mainBody.innerHTML = '<div class="onboarding-card"><p class="onboarding-desc">Connecting to RSIBox CLI…</p></div>';
-      return;
-    }
-
-    if (appState.status === 'not_installed') {
-      mainBody.innerHTML =
-        '<div class="onboarding-card">' +
-          '<h3 class="onboarding-title">Install the RSIBox CLI</h3>' +
-          '<p class="onboarding-desc">This extension is a lightweight GUI wrapper over the <code>rsibox</code> CLI. Install it and click Re-check.</p>' +
-          '<div class="code-row">' +
-            '<code>pip install rsibox</code>' +
-            '<button class="btn-secondary" id="copyInstallBtn">Copy</button>' +
-          '</div>' +
-          '<div class="banner-actions">' +
-            '<button class="btn-primary" id="recheckBtn">Re-check CLI</button>' +
-            '<button class="btn-secondary" id="cliSettingsBtn">Configure CLI Path</button>' +
-          '</div>' +
-        '</div>';
-      mainBody.querySelector('#copyInstallBtn')?.addEventListener('click', () => {
-        vscode.postMessage({ type: 'copyText', text: 'pip install rsibox', label: 'Install command' });
-      });
-      mainBody.querySelector('#recheckBtn')?.addEventListener('click', () => vscode.postMessage({ type: 'refresh' }));
-      mainBody.querySelector('#cliSettingsBtn')?.addEventListener('click', () => vscode.postMessage({ type: 'openSettings' }));
+      mainBody.innerHTML = '<div class="onboarding-card"><p class="onboarding-desc">Connecting to RSIBox…</p></div>';
       return;
     }
 
@@ -1132,13 +1108,15 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
       mainBody.innerHTML =
         '<div class="onboarding-card">' +
           '<h3 class="onboarding-title">Sign in to RSIBox</h3>' +
-          '<p class="onboarding-desc">Authenticate with your browser session via <code>rsibox login</code> (or launch VS Code with <code>RSIBOX_API_KEY</code> set).</p>' +
+          '<p class="onboarding-desc">Connect directly with an RSIBox API key (stored securely in VS Code), or authenticate via <code>RSIBOX_API_KEY</code> or a saved <code>rsibox login</code> session.</p>' +
           '<div class="banner-actions">' +
-            '<button class="btn-primary" id="signInBtn">Sign in with rsibox login</button>' +
+            '<button class="btn-primary" id="signInBtn">Sign in with API Key</button>' +
+            '<button class="btn-secondary" id="getKeyBtn">Get API Key</button>' +
             '<button class="btn-secondary" id="recheckAuthBtn">Refresh</button>' +
           '</div>' +
         '</div>';
       mainBody.querySelector('#signInBtn')?.addEventListener('click', () => vscode.postMessage({ type: 'login' }));
+      mainBody.querySelector('#getKeyBtn')?.addEventListener('click', () => vscode.postMessage({ type: 'openPortal' }));
       mainBody.querySelector('#recheckAuthBtn')?.addEventListener('click', () => vscode.postMessage({ type: 'refresh' }));
       return;
     }
