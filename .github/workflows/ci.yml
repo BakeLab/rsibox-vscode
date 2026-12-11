@@ -26,6 +26,14 @@ jobs:
           RSIBOX_REQUIRE_SHELLCHECK: 1
       - run: npm run build
       - run: npx @vscode/vsce package --no-dependencies
+      - name: Use minimum extension-host Node runtime
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20.14.0
+      - name: Test bundle on minimum runtime
+        run: node --test dist-test/*.test.js
+        env:
+          RSIBOX_REQUIRE_SHELLCHECK: 1
       - uses: actions/upload-artifact@v4
         with:
           name: rsibox-vscode-vsix
