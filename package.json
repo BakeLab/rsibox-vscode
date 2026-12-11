@@ -1,7 +1,7 @@
 {
   "name": "rsibox-vscode",
   "displayName": "RSIBox",
-  "description": "Manage RSIBox cloud GPU & CPU sandboxes, attach local .ipynb notebooks directly to GPU Jupyter kernels, and connect via Remote Tunnels.",
+  "description": "Manage RSIBox cloud GPU & CPU sandboxes and connect via Remote Tunnels.",
   "version": "0.2.0",
   "publisher": "rsibox",
   "license": "MIT",
@@ -24,9 +24,6 @@
     "sandbox",
     "gpu",
     "cloud",
-    "jupyter",
-    "notebook",
-    "ipynb",
     "remote-tunnels",
     "vscode"
   ],
@@ -34,8 +31,7 @@
     "vscode": "^1.92.0"
   },
   "activationEvents": [
-    "onView:rsibox.controlCenter",
-    "onNotebook:jupyter-notebook"
+    "onView:rsibox.controlCenter"
   ],
   "main": "./dist/extension.js",
   "contributes": {
@@ -94,12 +90,6 @@
         "category": "RSIBox"
       },
       {
-        "command": "rsibox.connectJupyter",
-        "title": "Attach Jupyter Kernel",
-        "category": "RSIBox",
-        "icon": "$(notebook)"
-      },
-      {
         "command": "rsibox.stopBox",
         "title": "Stop Box",
         "category": "RSIBox"
@@ -143,7 +133,7 @@
         "rsibox.defaultWorkspacePath": {
           "type": "string",
           "default": "/root/workspace",
-          "description": "Default remote folder path opened inside Desktop VS Code and used as the Jupyter server workspace."
+          "description": "Default remote folder path opened inside Desktop VS Code."
         }
       }
     }

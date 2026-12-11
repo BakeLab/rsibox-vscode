@@ -18,7 +18,6 @@ export type WebviewToExtensionMessage =
   | { type: 'createBox'; payload: CreateBoxInput }
   | { type: 'openDesktop'; boxId: string }
   | { type: 'openWeb'; boxId: string }
-  | { type: 'connectJupyter'; boxId: string }
   | { type: 'moreActions'; boxId: string };
 
 const MAX_BOX_ID_LEN = 128;
@@ -120,7 +119,6 @@ export function parseWebviewMessage(raw: unknown): WebviewToExtensionMessage | u
     }
     case 'openDesktop':
     case 'openWeb':
-    case 'connectJupyter':
     case 'moreActions':
       return isBoundedString(raw.boxId, MAX_BOX_ID_LEN) ? { type: raw.type, boxId: raw.boxId } : undefined;
     default:
