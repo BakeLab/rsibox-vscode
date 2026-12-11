@@ -31,7 +31,7 @@ describe('parseWebviewMessage', () => {
     for (const type of ['ready', 'refresh', 'login', 'openPortal', 'switchProject', 'openSettings', 'showOutput']) {
       assert.deepEqual(parseWebviewMessage({ type }), { type });
     }
-    for (const type of ['openDesktop', 'openWeb', 'connectJupyter', 'moreActions']) {
+    for (const type of ['openDesktop', 'openWeb', 'moreActions']) {
       assert.deepEqual(parseWebviewMessage({ type, boxId: 'sbx_1' }), { type, boxId: 'sbx_1' });
     }
     assert.deepEqual(parseWebviewMessage({ type: 'copyText', text: 'sbx_1', label: 'Box ID' }), {
@@ -56,6 +56,7 @@ describe('parseWebviewMessage', () => {
       {},
       { type: 42 },
       { type: 'unknown' },
+      { type: 'connectJupyter', boxId: 'sbx_1' },
       { type: '__proto__' },
       { type: 'openDesktop' },
       { type: 'openDesktop', boxId: '' },

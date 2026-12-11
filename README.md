@@ -1,6 +1,6 @@
 # RSIBox for Visual Studio Code
 
-A lightweight, zero-runtime-dependency VS Code extension for managing [RSIBox](https://rsibox.ai) cloud CPU & GPU sandboxes, attaching local `.ipynb` notebooks directly to remote GPU Jupyter kernels, and connecting in Desktop VS Code or `vscode.dev` via Remote Tunnels.
+A lightweight, zero-runtime-dependency VS Code extension for managing [RSIBox](https://rsibox.ai) cloud CPU & GPU sandboxes, connecting in Desktop VS Code or `vscode.dev` via Remote Tunnels.
 
 Powered directly by the official `@rsibox/sdk` TypeScript SDK — **no separate CLI installation required**.
 
@@ -9,7 +9,7 @@ Powered directly by the official `@rsibox/sdk` TypeScript SDK — **no separate 
   <img src="docs/screenshots/overview-light.png" alt="RSIBox Control Center beside a sample notebook" width="1440">
 </picture>
 
-*UI preview with sample data. Control Center with GPU, region, Jupyter ingress and lifetime indicators. The surrounding editor and notebook output are illustrative.*
+*UI preview with sample data from the earlier interface; its Jupyter controls are currently disabled. Control Center with GPU, region, Jupyter ingress and lifetime indicators. The surrounding editor and notebook output are illustrative.*
 
 ## Features
 
@@ -17,18 +17,19 @@ Powered directly by the official `@rsibox/sdk` TypeScript SDK — **no separate 
 - **Flexible Authentication**:
   - Sign in directly inside VS Code with an **RSIBox API key** stored securely in VS Code `SecretStorage` (`RSIBox: Sign In`).
   - Automatically detects `RSIBOX_API_KEY`, `RSIBOX_PROJECT`, `RSIBOX_API_URL`, and existing browser sessions created by `rsibox login` (`~/.config/rsibox/session-*.json`).
+<!-- Paused until remote kernel connectivity is validated.
 - **Seamless Local `.ipynb` GPU Kernels (`RSIBox GPU Sandboxes`)**: Soft-integrates with Microsoft's official `ms-toolsai.jupyter` `JupyterServerProvider` API (`createJupyterServerCollection`) so your running RSIBox GPU sandboxes appear natively inside VS Code's **Select Kernel** picker:
   - **Zero web redirect & zero GitHub OAuth / Remote Tunnels required**: provisions HTTPS ingress on port `8888`, bootstraps a headless `jupyter-server` secured by a 256-bit random token, and connects directly over the sandbox's unified HTTPS ingress domain (`https://<tunnel_host>`).
   - **Idempotent reuse & caching**: reattaches to an existing running `jupyter-server` without disturbing active kernels or GPU memory, and caches resolved connections in memory (automatically invalidated on box stop, project switch, sign-out, or refresh).
   - **Create new GPU sandboxes from the Kernel Picker**: choose **Create New RSIBox GPU Sandbox for Jupyter...** directly inside any `.ipynb` notebook to provision and attach a fresh GPU sandbox without leaving your editor.
   - **Active Jupyter & Multi-Region Visibility**: highlights running boxes that already expose port `8888` and displays `[region]` badges across the Control Center, QuickPick, and Kernel Picker.
-- **Activity Bar Control Center**: View all active and past Boxes (with GPU, `[region]`, and `Jupyter :8888` badges), switch projects, and monitor live 1-second TTL countdowns with expiration warnings.
+-->
+
+- **Activity Bar Control Center**: View all active and past Boxes (with GPU and `[region]` badges), switch projects, and monitor live 1-second TTL countdowns with expiration warnings.
 - **Dynamic Box Creation**: Collapsible Create Box panel populated directly from the RSIBox Project Offers API (CPU-only + offered GPU models/counts, quick resource presets, lifetime pills, and network mode).
-- **One-Click Desktop VS Code, Jupyter & Web Connections**:
-  - **Jupyter**: starts or attaches to the sandbox's headless `jupyter-server` and opens the native `.ipynb` Notebook Kernel Picker (or guides one-click install of `ms-toolsai.jupyter`).
+- **One-Click Desktop VS Code & Web Connections**:
   - **Desktop VS Code / Web**: bootstraps VS Code Remote Tunnels inside the Box over the SDK exec API, intercepts GitHub device-login prompts with a one-click **Copy Code & Open GitHub** notification, and opens `vscode-remote://tunnel+<name>/root/workspace` (or `vscode.dev`).
 - **Box Operations (`···`)**:
-  - Attach Jupyter Kernel
   - Run Shell Commands with live streaming output
   - Install Package Sets (`accelerator` / `docker`) with live streaming output
   - Direct-First File Upload & Download with end-to-end SHA-256 verification and atomic writes
@@ -45,9 +46,15 @@ Powered directly by the official `@rsibox/sdk` TypeScript SDK — **no separate 
    - Click **Sign in with API Key** in the RSIBox sidebar (or run `RSIBox: Sign In` from the Command Palette) — stored securely in VS Code `SecretStorage`.
    - Set `RSIBOX_API_KEY` in your environment.
    - Use an existing `rsibox login` browser session in `~/.config/rsibox`.
-2. **Recommended for `.ipynb` notebooks**: install Microsoft's [Jupyter](https://marketplace.visualstudio.com/items?itemName=ms-toolsai.jupyter) (`ms-toolsai.jupyter`) extension. This is an optional soft integration — RSIBox activates cleanly without it if you only need Box management or Remote Tunnels, and offers a one-click install if you invoke **Attach Jupyter Kernel**.
-3. **Optional for Desktop VS Code Remote Tunnels**: install Microsoft's [Remote - Tunnels](https://marketplace.visualstudio.com/items?itemName=ms-vscode.remote-server) extension (one-click install offered if missing).
+2. **Optional for Desktop VS Code Remote Tunnels**: install Microsoft's [Remote - Tunnels](https://marketplace.visualstudio.com/items?itemName=ms-vscode.remote-server) extension (one-click install offered if missing).
 
+## Notebooks in a remote workspace
+
+Open the Box through **Desktop VS Code** or **Web**, then install Microsoft's Python and Jupyter extensions in that remote workspace and select a Python environment with `ipykernel`. The kernel runs inside the Box over [Remote Tunnels](https://code.visualstudio.com/docs/remote/tunnels).
+
+The custom RSIBox kernel picker is temporarily disabled. Its implementation is retained, but it does not register a provider, activate Jupyter, or expose an Attach command.
+
+<!-- Paused remote kernel instructions.
 ## Using Local `.ipynb` Notebooks with RSIBox GPUs
 
 1. Open any local `.ipynb` file in VS Code.
@@ -55,17 +62,18 @@ Powered directly by the official `@rsibox/sdk` TypeScript SDK — **no separate 
 3. Pick a running sandbox (boxes with active `Jupyter :8888` ingress and GPU accelerators appear first, annotated with `[region]` and GPU model) — or pick **Create New RSIBox GPU Sandbox for Jupyter...** to launch a new one on demand.
 4. Run cells locally in VS Code while executing on your remote RSIBox GPU over the sandbox's unified virtual ingress domain.
 
+-->
+
 ## Configuration
 
 | Setting | Default | Description |
 | --- | --- | --- |
 | `rsibox.apiUrl` | `""` | Optional RSIBox API origin override (defaults to `RSIBOX_API_URL` or `https://rsibox.ai`). |
 | `rsibox.refreshIntervalSeconds` | `15` | Auto-refresh interval in seconds while the RSIBox sidebar is visible. |
-| `rsibox.defaultWorkspacePath` | `"/root/workspace"` | Default remote folder opened inside Desktop VS Code and used as the Jupyter server workspace. |
+| `rsibox.defaultWorkspacePath` | `"/root/workspace"` | Default remote folder opened inside Desktop VS Code. |
 
 ## Command Palette Commands
 
-- `RSIBox: Attach Jupyter Kernel`
 - `RSIBox: Refresh Boxes`
 - `RSIBox: Sign In` / `RSIBox: Sign Out`
 - `RSIBox: Switch Project`

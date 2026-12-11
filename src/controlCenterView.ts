@@ -776,11 +776,6 @@ export function buildControlCenterHtml(nonce: string, cspSource: string): string
   .meta-pill-region {
     color: var(--muted);
   }
-  .meta-pill-jupyter {
-    color: var(--rsibox-matcha);
-    border-color: var(--rsibox-matcha-border);
-    background: var(--rsibox-matcha-tint);
-  }
   .pill-dot {
     width: 5px;
     height: 5px;
@@ -1375,7 +1370,6 @@ export function buildControlCenterHtml(nonce: string, cspSource: string): string
       const compat = isCodeCompatible(box);
       const isConnecting = appState.connectingBoxId === box.id;
       const isRunning = box.state === 'running';
-      const hasJupyterTunnel = Array.isArray(box.tunnels) && box.tunnels.some((t) => t.port === 8888);
 
       const ttlHtml = !TERMINAL_STATES.has(box.state)
         ? '<div class="ttl-block" data-ttl-box="' + esc(box.id) + '">' +
@@ -1410,7 +1404,6 @@ export function buildControlCenterHtml(nonce: string, cspSource: string): string
           '<div class="box-specs">' +
             (accLabel ? '<span class="meta-pill meta-pill-gpu' + (isRunning ? ' active' : '') + '">' + esc(accLabel) + '</span>' : '') +
             (box.region ? '<span class="meta-pill meta-pill-region" title="Region">' + esc(box.region) + '</span>' : '') +
-            (hasJupyterTunnel ? '<span class="meta-pill meta-pill-jupyter" title="Jupyter ingress active on port 8888"><span class="pill-dot"></span>Jupyter :8888</span>' : '') +
             (specs.length ? '<span class="spec-summary">' + esc(specs.join(' · ')) + '</span>' : '') +
           '</div>' +
           ttlHtml +
@@ -1418,7 +1411,6 @@ export function buildControlCenterHtml(nonce: string, cspSource: string): string
             '<button class="card-btn card-btn-accent" data-desktop="' + esc(box.id) + '" ' + (!compat.ok || isConnecting ? 'disabled' : '') + ' title="' + esc(compat.ok ? 'Connect via Remote Tunnels in Desktop VS Code' : compat.reason) + '">' +
               (isConnecting ? 'Connecting…' : 'Desktop VS Code') +
             '</button>' +
-            '<button class="card-btn" data-jupyter="' + esc(box.id) + '" ' + (!isRunning || isConnecting ? 'disabled' : '') + ' title="' + esc(isRunning ? 'Attach Jupyter Kernel (.ipynb) — zero web redirect' : 'Box must be running to attach Jupyter') + '">Jupyter</button>' +
             '<button class="card-btn" data-web="' + esc(box.id) + '" ' + (!compat.ok || isConnecting ? 'disabled' : '') + ' title="' + esc(compat.ok ? 'Open in vscode.dev in browser' : compat.reason) + '">Web</button>' +
             '<button class="card-btn card-btn-more" data-more="' + esc(box.id) + '" title="More actions">···</button>' +
           '</div>' +
@@ -1445,9 +1437,6 @@ export function buildControlCenterHtml(nonce: string, cspSource: string): string
     });
     mainBody.querySelectorAll('[data-desktop]').forEach((btn) => {
       btn.addEventListener('click', () => vscode.postMessage({ type: 'openDesktop', boxId: btn.dataset.desktop }));
-    });
-    mainBody.querySelectorAll('[data-jupyter]').forEach((btn) => {
-      btn.addEventListener('click', () => vscode.postMessage({ type: 'connectJupyter', boxId: btn.dataset.jupyter }));
     });
     mainBody.querySelectorAll('[data-web]').forEach((btn) => {
       btn.addEventListener('click', () => vscode.postMessage({ type: 'openWeb', boxId: btn.dataset.web }));
