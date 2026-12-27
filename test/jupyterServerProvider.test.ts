@@ -268,4 +268,28 @@ describe('RsiboxJupyterServerProvider', () => {
     assert.equal(pReady.isRegistered, true);
     assert.deepEqual(installed.executed, [{ command: 'notebook.selectKernel', args: [] }]);
   });
+
+  it('closes underlying port forwards on invalidateBox, invalidateAll, and dispose', async () => {
+    const closed: string[] = [];
+    const client: JupyterSdkClient = {
+      listBoxes: async () => [makeBox({ id: 'sb_a' }), makeBox({ id: 'sb_b' })],
+      startJupyter: async (id) => {
+        const boxId = id ?? 'sb_a';
+        return makeInfo(boxId, 'tok_close', {
+          url: 'http://127.0.0.1:49100',
+          wsUrl: 'ws://127.0.0.1:49100',
+          close: async () => { closed.push(boxId); },
+        });
+      },
+    };
+    const provider = new RsiboxJupyterServerProvider({ client, vscode: makeFakeVscode().vs });
+    await provider.resolveJupyterServer({ id: 'sb_a', label: 'a' }, TOKEN);
+    await provider.resolveJupyterServer({ id: 'sb_b', label: 'b' }, TOKEN);
+
+    provider.invalidateBox('sb_a');
+    assert.deepEqual(closed, ['sb_a']);
+
+    provider.dispose();
+    assert.deepEqual(closed, ['sb_a', 'sb_b']);
+  });
 });

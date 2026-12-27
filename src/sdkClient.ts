@@ -17,14 +17,11 @@ import {
   CODE_SERVE_TIMEOUT_S,
   JUPYTER_BOOTSTRAP_TIMEOUT_S,
   JUPYTER_REMOTE_SCRIPT,
-  JUPYTER_TUNNEL_POLL_MS,
-  JUPYTER_TUNNEL_WAIT_MS,
 } from './guestScripts';
 import {
   buildCodeEditorLink,
   buildCreateSandboxRequest,
   buildJupyterCreateSandboxRequest,
-  buildJupyterEndpointUrls,
   classifySdkError,
   computeCodeTunnelName,
   isCodeBannerLine,
@@ -100,35 +97,12 @@ export interface RsiboxSdkClientOptions {
   log: (line: string) => void;
   fetch?: typeof globalThis.fetch;
   clientFactory?: (opts: RsiboxClientOptions) => RsiboxClient;
-  tunnelPollIntervalMs?: number;
-  tunnelWaitTimeoutMs?: number;
   codeReadyTimeoutMs?: number;
 }
 
 function abortReason(signal: AbortSignal | undefined): Error {
   const reason: unknown = signal?.reason;
   return reason instanceof Error ? reason : new DOMException('Operation cancelled.', 'AbortError');
-}
-
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
-  if (ms <= 0) {
-    return Promise.resolve();
-  }
-  return new Promise<void>((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(abortReason(signal));
-      return;
-    }
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(abortReason(signal));
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
 }
 
 function formatBytes(bytes: number): string {
@@ -145,20 +119,20 @@ export class RsiboxSdkClient {
   private readonly opts: RsiboxSdkClientOptions;
   private cachedClient: RsiboxClient | null = null;
   private clientGeneration = 0;
-  private readonly tunnelPollIntervalMs: number;
-  private readonly tunnelWaitTimeoutMs: number;
   private readonly codeReadyTimeoutMs: number;
 
   constructor(opts: RsiboxSdkClientOptions) {
     this.opts = opts;
-    this.tunnelPollIntervalMs = opts.tunnelPollIntervalMs ?? JUPYTER_TUNNEL_POLL_MS;
-    this.tunnelWaitTimeoutMs = opts.tunnelWaitTimeoutMs ?? JUPYTER_TUNNEL_WAIT_MS;
     this.codeReadyTimeoutMs = opts.codeReadyTimeoutMs ?? CODE_READY_WAIT_MS;
   }
 
   resetClient(): void {
+    const prev = this.cachedClient;
     this.cachedClient = null;
     this.clientGeneration += 1;
+    if (prev && typeof prev.close === 'function') {
+      void prev.close();
+    }
   }
 
   private createSdkClient(overrides?: Partial<RsiboxClientOptions>): RsiboxClient {
@@ -390,51 +364,6 @@ export class RsiboxSdkClient {
     }
   }
 
-  private async resolveJupyterTunnel(
-    client: RsiboxClient,
-    initial: SandboxResponse,
-    port: number,
-    signal?: AbortSignal,
-  ): Promise<{ tunnel: NonNullable<SandboxResponse['tunnels']>[number]; box: SandboxResponse }> {
-    const findTunnel = (box: SandboxResponse) =>
-      box.tunnels?.find((t) => t.port === port);
-
-    let box = initial;
-    const immediate = findTunnel(box);
-    if (immediate) {
-      return { tunnel: immediate, box };
-    }
-
-    const configuredPorts = box.spec.ingress?.ports ?? [];
-    if (!configuredPorts.includes(port)) {
-      throw new RsiboxClientError(
-        'API_ERROR',
-        `Box ${box.id} does not expose ingress port ${port}; create a new Jupyter sandbox to enable HTTPS ingress.`,
-      );
-    }
-
-    const deadline = Date.now() + this.tunnelWaitTimeoutMs;
-    while (Date.now() < deadline) {
-      await sleep(this.tunnelPollIntervalMs, signal);
-      box = await client.getSandbox(box.id, signal);
-      if (box.state !== 'running') {
-        throw new RsiboxClientError(
-          'API_ERROR',
-          `Box ${box.id} is ${box.state}; Jupyter requires a running Box.`,
-        );
-      }
-      const found = findTunnel(box);
-      if (found) {
-        return { tunnel: found, box };
-      }
-    }
-
-    throw new RsiboxClientError(
-      'API_ERROR',
-      `Box ${box.id} configures ingress port ${port}, but its tunnel hostname is not available yet; retry shortly.`,
-    );
-  }
-
   async startJupyter(
     boxId?: string,
     opts?: JupyterStartOptions,
@@ -460,7 +389,7 @@ export class RsiboxSdkClient {
       const created = !boxId?.trim();
       let box: SandboxResponse;
       if (created) {
-        const req = buildJupyterCreateSandboxRequest(opts, port);
+        const req = buildJupyterCreateSandboxRequest(opts);
         reportLine('Submitting Jupyter sandbox create request…');
         const submitted = await client.createSandbox(req, { signal });
         reportLine(`Box ${submitted.id} (${submitted.state}) — waiting until running…`);
@@ -486,16 +415,6 @@ export class RsiboxSdkClient {
       if (boxInfo.runtime !== 'sandbox-vm') {
         throw new RsiboxClientError('API_ERROR', 'Jupyter requires a Linux sandbox-vm Box.');
       }
-      if (boxInfo.network !== 'gateway') {
-        throw new RsiboxClientError(
-          'API_ERROR',
-          'Jupyter requires gateway networking for TLS ingress.',
-        );
-      }
-
-      const resolved = await this.resolveJupyterTunnel(client, box, port, signal);
-      box = resolved.box;
-      const { url, wsUrl } = buildJupyterEndpointUrls(resolved.tunnel);
 
       reportLine('Preparing Jupyter server…');
       let stderrBuf = '';
@@ -532,6 +451,15 @@ export class RsiboxSdkClient {
       }
 
       const ready = parseJupyterReadyOutput(execResult.stdout);
+      reportLine('Opening private port connection…');
+      const forward = await client.connectSandboxPort(box.id, port);
+      if (signal?.aborted) {
+        await forward.close();
+        throw abortReason(signal);
+      }
+
+      const url = forward.url;
+      const wsUrl = url.replace(/^http:\/\//, 'ws://');
       const region = box.region?.trim() || undefined;
       this.opts.log(
         `Jupyter server ready: box=${box.id} url=${url} port=${port}${region ? ` region=${region}` : ''}${ready.reused ? ' (reused)' : ''}`,
@@ -542,11 +470,11 @@ export class RsiboxSdkClient {
         url,
         wsUrl,
         token: ready.token,
-        tunnelHost: resolved.tunnel.host,
         port,
         ...(region ? { region } : {}),
         workspace,
         created,
+        close: () => forward.close(),
       };
     } catch (err) {
       throw this.wrapError(err, signal);

@@ -223,7 +223,7 @@ describe('SDK response mappers', () => {
 describe('SDK request builders & validators', () => {
   it('does not round fractional CPU or accelerator counts down to zero', () => {
     assert.equal(buildCreateSandboxRequest({ cores: 0.5 }).spec?.cpu?.vcpus, undefined);
-    assert.equal(buildJupyterCreateSandboxRequest({ cores: 0.5 }, 8888).spec?.cpu?.vcpus, 2);
+    assert.equal(buildJupyterCreateSandboxRequest({ cores: 0.5 }).spec?.cpu?.vcpus, 2);
     assert.deepEqual(parseAcceleratorSpec('h100', 0.5), { model: 'h100', count: 1 });
   });
 
@@ -269,7 +269,7 @@ describe('SDK request builders & validators', () => {
     );
 
     assert.deepEqual(
-      buildJupyterCreateSandboxRequest({ accelerator: 'h100', name: 'nb-gpu' }, 8888),
+      buildJupyterCreateSandboxRequest({ accelerator: 'h100', name: 'nb-gpu' }),
       {
         name: 'nb-gpu',
         spec: {
@@ -279,12 +279,11 @@ describe('SDK request builders & validators', () => {
           disk_mb: 51200,
           life: '24h',
           accelerator: { model: 'h100', count: 1 },
-          ingress: { ports: [8888], allow_cidrs: ['0.0.0.0/0'] },
         },
       },
     );
 
-    assert.throws(() => buildJupyterCreateSandboxRequest({ accelerator: 'class=mps' }, 8888));
+    assert.throws(() => buildJupyterCreateSandboxRequest({ accelerator: 'class=mps' }));
   });
 
   it('validates Jupyter ports, workspaces, tunnel hosts, and builds endpoint URLs', () => {

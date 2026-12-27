@@ -124,12 +124,11 @@ export interface CreateBoxInput {
   network?: 'gateway' | 'none';
 }
 
-export interface JupyterStartOptions extends Omit<CreateBoxInput, 'network'> {
+export interface JupyterStartOptions extends CreateBoxInput {
   memory?: string;
   disk?: string;
   port?: number;
   workspace?: string;
-  allowCidrs?: string[];
   noInstall?: boolean;
   noBrowser?: boolean;
 }
@@ -139,11 +138,12 @@ export interface JupyterConnectionInfo {
   url: string;
   wsUrl: string;
   token: string;
-  tunnelHost: string;
+  tunnelHost?: string;
   port: number;
   region?: string;
   workspace: string;
   created: boolean;
+  close?: () => Promise<void>;
 }
 
 export type PackageSetName = 'accelerator' | 'docker';
@@ -506,7 +506,6 @@ export function buildCreateSandboxRequest(input: CreateBoxInput): CreateSandboxP
 
 export function buildJupyterCreateSandboxRequest(
   opts: JupyterStartOptions | undefined,
-  port: number,
 ): CreateSandboxPayload {
   const accelerator = parseAcceleratorSpec(opts?.accelerator, opts?.acceleratorCount);
   if (accelerator?.class === 'mps') {
@@ -516,15 +515,13 @@ export function buildJupyterCreateSandboxRequest(
   const cores = posInt(opts?.cores) ?? 2;
   const memoryMb = parseSizeToMb(opts?.memory) ?? gibToMb(opts?.memoryGiB) ?? 4096;
   const diskMb = parseSizeToMb(opts?.disk) ?? gibToMb(opts?.diskGiB) ?? 51200;
-  const allowCidrs =
-    opts?.allowCidrs && opts.allowCidrs.length > 0 ? opts.allowCidrs : ['0.0.0.0/0'];
 
   return {
     name: opts?.name?.trim() || 'jupyter',
     ...(opts?.region?.trim() ? { region: opts.region.trim() } : {}),
     spec: {
       runtime: 'sandbox-vm',
-      network: 'gateway',
+      network: opts?.network ?? 'gateway',
       cpu: {
         vcpus: cores,
         memory_mb: memoryMb,
@@ -532,10 +529,6 @@ export function buildJupyterCreateSandboxRequest(
       disk_mb: diskMb,
       life: opts?.life?.trim() || '24h',
       ...(accelerator ? { accelerator } : {}),
-      ingress: {
-        ports: [port],
-        allow_cidrs: allowCidrs,
-      },
     },
   };
 }

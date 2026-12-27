@@ -84,8 +84,19 @@ export class RsiboxJupyterServerProvider
 
   get isRegistered(): boolean { return this.collection !== undefined; }
   getCachedConnection(boxId: string): JupyterConnectionInfo | undefined { return this.cache.get(boxId)?.info; }
-  invalidateBox(boxId: string): void { this.cacheGeneration += 1; this.cache.delete(boxId); this.changeEmitter.fire(); }
-  invalidateAll(): void { this.cacheGeneration += 1; this.cache.clear(); this.changeEmitter.fire(); }
+  invalidateBox(boxId: string): void {
+    this.cacheGeneration += 1;
+    const prev = this.cache.get(boxId);
+    this.cache.delete(boxId);
+    void prev?.info.close?.();
+    this.changeEmitter.fire();
+  }
+  invalidateAll(): void {
+    this.cacheGeneration += 1;
+    for (const entry of this.cache.values()) void entry.info.close?.();
+    this.cache.clear();
+    this.changeEmitter.fire();
+  }
   notifyServersChanged(): void { this.changeEmitter.fire(); }
 
   async registerIfAvailable(): Promise<boolean> {
@@ -127,7 +138,12 @@ export class RsiboxJupyterServerProvider
     if (generation !== this.cacheGeneration) return [];
     const running = boxes.filter((b) => b.state === 'running');
     const runningIds = new Set(running.map((b) => b.id));
-    for (const id of this.cache.keys()) if (!runningIds.has(id)) this.cache.delete(id);
+    for (const [id, entry] of this.cache.entries()) {
+      if (!runningIds.has(id)) {
+        this.cache.delete(id);
+        void entry.info.close?.();
+      }
+    }
     running.sort((a, b) => {
       const byTunnel = Number(hasBoxTunnelPort(b, JUPYTER_DEFAULT_PORT)) - Number(hasBoxTunnelPort(a, JUPYTER_DEFAULT_PORT));
       if (byTunnel !== 0) return byTunnel;
@@ -227,6 +243,7 @@ export class RsiboxJupyterServerProvider
   }
 
   dispose(): void {
+    for (const entry of this.cache.values()) void entry.info.close?.();
     this.cache.clear();
     this.collection?.dispose();
     this.collection = undefined;
@@ -236,7 +253,12 @@ export class RsiboxJupyterServerProvider
   private defaultWorkspace(): string { return this.opts.getDefaultWorkspace?.().trim() || '/root/workspace'; }
 
   private cacheServer(info: JupyterConnectionInfo, id: string, label: string, generation: number): JupyterServer {
-    if (generation !== this.cacheGeneration) throw new this.opts.vscode.CancellationError();
+    if (generation !== this.cacheGeneration) {
+      void info.close?.();
+      throw new this.opts.vscode.CancellationError();
+    }
+    const prev = this.cache.get(id);
+    if (prev && prev.info !== info) void prev.info.close?.();
     const server: JupyterServer = {
       id,
       label,
