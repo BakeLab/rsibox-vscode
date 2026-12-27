@@ -1030,4 +1030,101 @@ describe('RsiboxSdkClient', () => {
       }
     }
   });
+
+  it('uses P2P CLI port-forward when gateway advertises p2p_sessions and falls back if CLI is unavailable', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'rsibox-vscode-p2p-'));
+    try {
+      const fakeCli = path.join(tmpDir, 'rsibox');
+      const envDump = path.join(tmpDir, 'env.txt');
+      await fs.writeFile(
+        fakeCli,
+        `#!/bin/sh\nprintf '%s|%s|%s|%s' "$*" "$RSIBOX_API_URL" "$RSIBOX_API_KEY" "$RSIBOX_PROJECT" > "${envDump}"\nprintf '{"box_id":"sbx_p2p","local_host":"127.0.0.1","local_port":52345,"remote_port":8888,"url":"http://127.0.0.1:52345","transport":"p2p"}\\n'\ntrap 'exit 0' TERM INT\nsleep 30\n`,
+        { mode: 0o755 },
+      );
+
+      const token = 'a'.repeat(64);
+      const mockFetch: typeof globalThis.fetch = async (input, init) => {
+        const url = requestUrl(input);
+        const method = init?.method ?? 'GET';
+        if (method === 'GET' && url.endsWith('/compute/healthz')) {
+          return jsonResponse({ ok: true, sandbox_features: ['exposed_ports', 'p2p_sessions'] });
+        }
+        if (method === 'GET' && url.endsWith('/compute/v1/sandboxes/sbx_p2p')) {
+          return jsonResponse(makeSandbox({ id: 'sbx_p2p', state: 'running' }));
+        }
+        if (method === 'POST' && url.endsWith('/compute/v1/sandboxes/sbx_p2p/exec')) {
+          return jsonResponse({ exec_id: 'ex_j', run_id: 'run_j' });
+        }
+        if (method === 'GET' && url.includes('/compute/v1/execs/ex_j/output')) {
+          return jsonResponse({
+            exec: { exec_id: 'ex_j', run_id: 'run_j', sandbox_id: 'sbx_p2p', state: 'done', exit_code: 0, oom_killed: false },
+            stdout: {
+              segments: [{ id: 1, ts_ms: 1, timestamp: '2026-01-01T00:00:00Z', data: `RSIBOX_JUPYTER_READY {"token":"${token}","reused":true}\n` }],
+              next_since: 1,
+            },
+            stderr: { segments: [], next_since: 0 },
+            output_complete: true,
+          });
+        }
+        return jsonResponse({ error: 'not_found' }, 404);
+      };
+
+      const client = new RsiboxSdkClient({
+        getApiUrl: () => 'https://rsibox.example',
+        getApiKey: async () => 'rsi_vscode_secret',
+        getProject: () => 'ml-vscode',
+        setProject: async () => undefined,
+        log: () => undefined,
+        fetch: mockFetch,
+        cliBinary: fakeCli,
+      });
+
+      const info = await client.startJupyter('sbx_p2p', { port: 8888 });
+      try {
+        assert.equal(info.url, 'http://127.0.0.1:52345');
+        assert.equal(info.wsUrl, 'ws://127.0.0.1:52345');
+        assert.equal(info.isHealthy?.(), true);
+        const dumped = await fs.readFile(envDump, 'utf8');
+        const [argvPart, urlPart, keyPart, projPart] = dumped.split('|');
+        assert.ok(argvPart?.includes('box port-forward sbx_p2p 0:8888 --expose --transport auto --json'));
+        assert.ok(!argvPart?.includes('rsi_vscode_secret'));
+        assert.equal(urlPart, 'https://rsibox.example');
+        assert.equal(keyPart, 'rsi_vscode_secret');
+        assert.equal(projPart, 'ml-vscode');
+      } finally {
+        await info.close?.();
+      }
+      assert.equal(info.isHealthy?.(), false);
+
+      // Missing CLI falls back to SDK connectSandboxPort.
+      let privateCalled = false;
+      const fallbackClient = new RsiboxSdkClient({
+        getApiUrl: () => 'https://rsibox.example',
+        getApiKey: async () => 'rsi_vscode_secret',
+        getProject: () => 'ml-vscode',
+        setProject: async () => undefined,
+        log: () => undefined,
+        fetch: mockFetch,
+        cliBinary: path.join(tmpDir, 'nonexistent-rsibox'),
+        clientFactory: (opts) => {
+          const inner = new RsiboxClient(opts);
+          inner.connectSandboxPort = async () => {
+            privateCalled = true;
+            return {
+              url: 'http://127.0.0.1:49999',
+              check: () => undefined,
+              close: async () => undefined,
+            } as unknown as Awaited<ReturnType<RsiboxClient['connectSandboxPort']>>;
+          };
+          return inner;
+        },
+      });
+      const fb = await fallbackClient.startJupyter('sbx_p2p', { port: 8888 });
+      assert.equal(privateCalled, true);
+      assert.equal(fb.url, 'http://127.0.0.1:49999');
+      await fb.close?.();
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
