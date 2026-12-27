@@ -5,15 +5,11 @@ import {
   buildCodeEditorLink,
   buildCreateSandboxRequest,
   buildJupyterCreateSandboxRequest,
-  buildJupyterEndpointUrls,
   buildRemoteTunnelUriString,
   classifySdkError,
   computeCodeTunnelName,
   formatAccelerator,
   formatDurationMs,
-  formatMemoryMb,
-  formatTtl,
-  hasBoxTunnelPort,
   isBoxCodeCompatible,
   isCodeBannerLine,
   isCodeTunnelReady,
@@ -22,12 +18,10 @@ import {
   mapProjectOffers,
   mapSandboxList,
   parseAcceleratorSpec,
-  parseCodeEditorUrl,
   parseCodePrepareOutput,
   parseCodeReadyLine,
   parseDeviceAuthPrompt,
   parseJupyterReadyOutput,
-  parseLifeToMs,
   parseSizeToMb,
   redactSecrets,
   stripCodeLogPrefix,
@@ -38,9 +32,14 @@ import {
 describe('SDK response mappers', () => {
   it('handles incomplete responses without assuming box compatibility', () => {
     assert.deepEqual(mapProjectList(null), []);
-    assert.deepEqual(mapSandboxList({ items: [null, { id: 'sbx_unknown', state: 'running', spec: null }] }).map((box) => ({
-      runtime: box.runtime, network: box.network, compatible: isBoxCodeCompatible(box).ok,
-    })), [{ runtime: 'unknown', network: 'unknown', compatible: false }]);
+    assert.deepEqual(
+      mapSandboxList({ items: [null, { id: 'sbx_unknown', state: 'running', spec: null }] }).map((box) => ({
+        runtime: box.runtime,
+        network: box.network,
+        compatible: isBoxCodeCompatible(box).ok,
+      })),
+      [{ runtime: 'unknown', network: 'unknown', compatible: false }],
+    );
     assert.deepEqual(mapProjectOffers({ gpus: null, limits: null }).gpus.offered, []);
     assert.deepEqual(mapLifecycleEvents(null), { items: [], truncated: false });
   });
@@ -117,7 +116,7 @@ describe('SDK response mappers', () => {
     assert.equal(nullable.limits.maxLifeSeconds, null);
   });
 
-  it('maps and sorts active boxes ahead of terminated boxes, including region and tunnels', () => {
+  it('maps and sorts active boxes ahead of terminated boxes, including region', () => {
     const boxes = mapSandboxList({
       items: [
         {
@@ -150,7 +149,6 @@ describe('SDK response mappers', () => {
           state_reason: null,
           project_id: 'proj_1',
           region: 'us-west-2',
-          tunnels: [{ host: 'abc.rsibox.ai', port: 8888, tls_port: 443 }],
           network: 'gateway',
           allowed_hosts: [],
           created_ms: 1700000001000,
@@ -197,10 +195,7 @@ describe('SDK response mappers', () => {
       ['sbx_gpu', 'sbx_creating', 'sbx_old'],
     );
     assert.equal(boxes[0]!.region, 'us-west-2');
-    assert.equal(hasBoxTunnelPort(boxes[0]!, 8888), true);
-    assert.equal(hasBoxTunnelPort(boxes[0]!, 9999), false);
     assert.equal(formatAccelerator(boxes[0]!.accelerator), 'H100 ×2');
-    assert.equal(formatMemoryMb(boxes[0]!.memoryMb), '32 GiB');
     assert.equal(isBoxCodeCompatible(boxes[0]!).ok, true);
     assert.equal(isBoxCodeCompatible(boxes[1]!).ok, false);
     assert.equal(isBoxCodeCompatible(boxes[2]!).ok, false);
@@ -251,12 +246,10 @@ describe('SDK request builders & validators', () => {
         accelerator: 'h100',
         acceleratorCount: 2,
         life: '8h',
-        region: 'us-east-1',
         network: 'gateway',
       }),
       {
         name: 'train-run',
-        region: 'us-east-1',
         spec: {
           runtime: 'sandbox-vm',
           cpu: { vcpus: 8, memory_mb: 32768 },
@@ -286,7 +279,7 @@ describe('SDK request builders & validators', () => {
     assert.throws(() => buildJupyterCreateSandboxRequest({ accelerator: 'class=mps' }));
   });
 
-  it('validates Jupyter ports, workspaces, tunnel hosts, and builds endpoint URLs', () => {
+  it('validates Jupyter ports and workspaces', () => {
     assert.equal(validateJupyterPort(undefined), 8888);
     assert.equal(validateJupyterPort(9000), 9000);
     assert.throws(() => validateJupyterPort(0));
@@ -296,16 +289,6 @@ describe('SDK request builders & validators', () => {
     assert.equal(validateJupyterWorkspace('/root/workspace/../work'), '/root/work');
     assert.throws(() => validateJupyterWorkspace('relative/path'));
     assert.throws(() => validateJupyterWorkspace('/root/bad\npath'));
-
-    assert.deepEqual(buildJupyterEndpointUrls({ host: 'abc.rsibox.ai', tls_port: 443 }), {
-      url: 'https://abc.rsibox.ai',
-      wsUrl: 'wss://abc.rsibox.ai',
-    });
-    assert.deepEqual(buildJupyterEndpointUrls({ host: 'abc.rsibox.ai', tls_port: 8443 }), {
-      url: 'https://abc.rsibox.ai:8443',
-      wsUrl: 'wss://abc.rsibox.ai:8443',
-    });
-    assert.throws(() => buildJupyterEndpointUrls({ host: 'bad host/path' }));
   });
 });
 
@@ -323,7 +306,7 @@ describe('Guest script output parsers', () => {
     );
   });
 
-  it('parses VS Code prepare and RSIBOX_CODE_READY outputs', () => {
+  it('parses VS Code prepare and RSIBOX_CODE_READY outputs and percent-encodes workspace paths', () => {
     const prep = parseCodePrepareOutput(
       '{"license_accepted":true,"tunnel":{"name":"rsi-0123456789abcdef","tunnel":"Connected","has_editor_link":true}}\n',
     );
@@ -341,6 +324,19 @@ describe('Guest script output parsers', () => {
       tunnelName: 'rsi-0123456789abcdef',
       remoteFolder: '/root/workspace',
     });
+    assert.deepEqual(buildCodeEditorLink('rsi-0123456789abcdef', '/root/my lab/nb#1?v=2'), {
+      url: 'https://vscode.dev/tunnel/rsi-0123456789abcdef/root/my%20lab/nb%231%3Fv%3D2',
+      tunnelName: 'rsi-0123456789abcdef',
+      remoteFolder: '/root/my lab/nb#1?v=2',
+    });
+    assert.equal(
+      buildRemoteTunnelUriString('rsi-a1b2c3d4e5f67890', '/root/workspace'),
+      'vscode-remote://tunnel+rsi-a1b2c3d4e5f67890/root/workspace',
+    );
+    assert.equal(
+      buildRemoteTunnelUriString('rsi-a1b2c3d4e5f67890', '/root/my project/100%#a?b=1'),
+      'vscode-remote://tunnel+rsi-a1b2c3d4e5f67890/root/my%20project/100%25%23a%3Fb%3D1',
+    );
 
     const deterministic = computeCodeTunnelName('https://rsibox.ai', 'default', 'sbx_123');
     assert.match(deterministic, /^rsi-[0-9a-f]{16}$/);
@@ -357,19 +353,7 @@ describe('Guest script output parsers', () => {
     assert.equal(isCodeBannerLine('Tunnel connected'), false);
   });
 
-  it('extracts tunnel name and workspace folder from editor URL and device auth prompts', () => {
-    const link = parseCodeEditorUrl('https://vscode.dev/tunnel/rsi-a1b2c3d4e5f67890/root/workspace\n');
-    assert.deepEqual(link, {
-      url: 'https://vscode.dev/tunnel/rsi-a1b2c3d4e5f67890/root/workspace',
-      tunnelName: 'rsi-a1b2c3d4e5f67890',
-      remoteFolder: '/root/workspace',
-    });
-    assert.equal(
-      buildRemoteTunnelUriString(link.tunnelName, '/root/workspace'),
-      'vscode-remote://tunnel+rsi-a1b2c3d4e5f67890/root/workspace',
-    );
-    assert.equal(parseCodeEditorUrl('Preparing VS Code...\n'), null);
-
+  it('allowlists only trusted GitHub/Microsoft device-auth verification URLs', () => {
     assert.deepEqual(
       parseDeviceAuthPrompt(
         'To grant access to the server, please log into https://github.com/login/device and use code WXYZ-9876',
@@ -377,26 +361,52 @@ describe('Guest script output parsers', () => {
       { verificationUri: 'https://github.com/login/device', userCode: 'WXYZ-9876' },
     );
     assert.deepEqual(
-      parseDeviceAuthPrompt('Open https://github.com/login/device\nEnter code: ABCD-1234'),
+      parseDeviceAuthPrompt('Open https://GitHub.com/login/device/\nEnter code: abcd-1234'),
       { verificationUri: 'https://github.com/login/device', userCode: 'ABCD-1234' },
+    );
+    assert.deepEqual(
+      parseDeviceAuthPrompt('Open https://microsoft.com/devicelogin and enter code MSFT-1111'),
+      { verificationUri: 'https://microsoft.com/devicelogin', userCode: 'MSFT-1111' },
+    );
+    assert.deepEqual(
+      parseDeviceAuthPrompt(
+        'log into https://login.microsoftonline.com/common/oauth2/deviceauth and use code AAD-2222',
+      ),
+      {
+        verificationUri: 'https://login.microsoftonline.com/common/oauth2/deviceauth',
+        userCode: 'AAD-2222',
+      },
+    );
+
+    // Reject phishing / untrusted URLs, query parameters, userinfo, and unexpected paths
+    const untrusted = [
+      'Open https://evil.example/login/device and enter code PHISH-1',
+      'To grant access, please log into https://github.com.evil.example/login/device and use code PHISH-2',
+      'Open https://github.com@evil.example/login/device\nEnter code: PHISH-3',
+      'Open https://github.com/login/device?redirect=https://evil.example and enter code PHISH-4',
+      'Open https://rsibox.ai/device and enter code PHISH-5',
+      'Open https://github.com/login/other and enter code PHISH-6',
+    ];
+    for (const line of untrusted) {
+      assert.equal(parseDeviceAuthPrompt(line), null, `expected rejection for: ${line}`);
+    }
+
+    // An earlier untrusted line in the rolling log window must not mask a later trusted prompt
+    assert.deepEqual(
+      parseDeviceAuthPrompt(
+        'Open https://evil.example/login/device and enter code BAD-0000\n' +
+          'To grant access, please log into https://github.com/login/device and use code GOOD-9999',
+      ),
+      { verificationUri: 'https://github.com/login/device', userCode: 'GOOD-9999' },
     );
   });
 });
 
-describe('TTL, error classification & secret redaction', () => {
-  it('parses life strings and computes urgency thresholds', () => {
-    assert.equal(parseLifeToMs('4h'), 4 * 3_600_000);
-    assert.equal(parseLifeToMs('1d12h'), 36 * 3_600_000);
+describe('Duration formatting, error classification & secret redaction', () => {
+  it('formats durations cleanly', () => {
     assert.equal(formatDurationMs(3_720_000), '1h 2m');
-
-    const now = 1_000_000;
-    const normal = formatTtl(now + 2 * 3_600_000, '4h', 'running', now);
-    assert.equal(normal.urgency, 'normal');
-    assert.equal(normal.pct, 50);
-
-    assert.equal(formatTtl(now + 10 * 60_000, '1h', 'running', now).urgency, 'warn');
-    assert.equal(formatTtl(now + 2 * 60_000, '1h', 'running', now).urgency, 'critical');
-    assert.equal(formatTtl(now - 5_000, '1h', 'running', now).urgency, 'expired');
+    assert.equal(formatDurationMs(65_000), '1m 5s');
+    assert.equal(formatDurationMs(0), '0s');
   });
 
   it('classifies SDK errors into NOT_AUTHENTICATED, CANCELLED, and API_ERROR', () => {
@@ -415,19 +425,53 @@ describe('TTL, error classification & secret redaction', () => {
     assert.equal(classifySdkError(new Error('aborted'), true), 'CANCELLED');
   });
 
-  it('redacts tokens and bearer headers from logs', () => {
-    const line =
-      'Ready at https://a.rsibox.ai/lab?token=sec_123&x=1 {"token":"sec_456"} Authorization: token sec_789 Authorization: Bearer sk_live_abc';
-    const redacted = redactSecrets(line);
-    assert.ok(
-      !redacted.includes('sec_123') &&
-        !redacted.includes('sec_456') &&
-        !redacted.includes('sec_789') &&
-        !redacted.includes('sk_live_abc'),
-    );
+  it('redacts tokens, headers, env vars, single-quoted dicts, API key prefixes, and explicit secrets', () => {
+    const line = [
+      'Ready at https://a.rsibox.ai/lab?token=sec_123&x=1',
+      'token=standalone_tok',
+      'JUPYTER_TOKEN=jup_env_secret',
+      'JUPYTER_TOKEN="jup_quoted_secret"',
+      '{"token":"sec_456"}',
+      "{'token': 'single_quoted_789'}",
+      'Authorization: token sec_789',
+      'Authorization: Bearer sk_live_abc',
+      'Proxy-Authorization: Bearer node_proxy_secret',
+      'RSIBOX_API_KEY=rsibox_live_key999',
+      'alt=rsi_shortkey123',
+      'tunnel=rsi-0123456789abcdef',
+      'custom=explicit_secret_value',
+    ].join(' ');
+
+    const redacted = redactSecrets(line, ['explicit_secret_value']);
+    for (const leaked of [
+      'sec_123',
+      'standalone_tok',
+      'jup_env_secret',
+      'jup_quoted_secret',
+      'sec_456',
+      'single_quoted_789',
+      'sec_789',
+      'sk_live_abc',
+      'node_proxy_secret',
+      'rsibox_live_key999',
+      'rsi_shortkey123',
+      'explicit_secret_value',
+    ]) {
+      assert.equal(redacted.includes(leaked), false, `expected secret "${leaked}" to be redacted in: ${redacted}`);
+    }
+
     assert.ok(redacted.includes('https://a.rsibox.ai/lab?token=<redacted>&x=1'));
+    assert.ok(redacted.includes('token=<redacted>'));
+    assert.ok(redacted.includes('JUPYTER_TOKEN=<redacted>'));
+    assert.ok(redacted.includes('JUPYTER_TOKEN="<redacted>"'));
     assert.ok(redacted.includes('"token":"<redacted>"'));
+    assert.ok(redacted.includes("'token': '<redacted>'"));
     assert.ok(redacted.includes('Authorization: token <redacted>'));
     assert.ok(redacted.includes('Authorization: Bearer <redacted>'));
+    assert.ok(redacted.includes('Proxy-Authorization: Bearer <redacted>'));
+    assert.ok(redacted.includes('RSIBOX_API_KEY=<redacted>'));
+    assert.ok(redacted.includes('alt=<redacted>'));
+    assert.ok(redacted.includes('tunnel=rsi-0123456789abcdef'));
+    assert.ok(redacted.includes('custom=<redacted>'));
   });
 });

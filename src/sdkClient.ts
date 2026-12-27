@@ -3,11 +3,14 @@ import { writeAll } from './fileWrites';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import {
+  resolveConfig,
   resolveOrigin,
   RsiboxAPIError,
   RsiboxClient,
   type MeResponse,
+  type ResolvedConfig,
   type RsiboxClientOptions,
+  type RunCommandResult,
   type SandboxResponse,
 } from '@rsibox/sdk';
 import {
@@ -79,6 +82,7 @@ export class RsiboxClientError extends Error {
 }
 
 export interface CodeTunnelCallbacks {
+  workspace?: string;
   onLine?: (line: string) => void;
   onDeviceAuth?: (prompt: DeviceAuthPrompt) => void;
   signal?: AbortSignal;
@@ -95,14 +99,47 @@ export interface RsiboxSdkClientOptions {
   getProject: () => string | undefined;
   setProject: (slug: string | undefined) => Promise<void>;
   log: (line: string) => void;
+  onClientReset?: () => void;
   fetch?: typeof globalThis.fetch;
   clientFactory?: (opts: RsiboxClientOptions) => RsiboxClient;
   codeReadyTimeoutMs?: number;
 }
 
+const MAX_LIST_BOXES_PAGES = 10;
+
 function abortReason(signal: AbortSignal | undefined): Error {
   const reason: unknown = signal?.reason;
   return reason instanceof Error ? reason : new DOMException('Operation cancelled.', 'AbortError');
+}
+
+function assertExecSucceeded(
+  res: RunCommandResult,
+  label: string,
+  opts?: { includeStderr?: boolean },
+): void {
+  if (res.oomKilled === true) {
+    throw new RsiboxClientError(
+      'API_ERROR',
+      `${label} was terminated due to out-of-memory (OOM).`,
+    );
+  }
+  if (res.state !== 'done') {
+    const detail = opts?.includeStderr ? redactSecrets(res.stderr.trim()) : '';
+    throw new RsiboxClientError(
+      'API_ERROR',
+      detail
+        ? `${label} did not complete (state: ${res.state}): ${detail}`
+        : `${label} did not complete (state: ${res.state}).`,
+    );
+  }
+  if (res.exitCode !== 0) {
+    const detail = opts?.includeStderr ? redactSecrets(res.stderr.trim()) : '';
+    const codeDesc = res.exitCode === null ? 'unknown exit code' : `code ${res.exitCode}`;
+    throw new RsiboxClientError(
+      'API_ERROR',
+      detail ? `${label} exited with ${codeDesc}: ${detail}` : `${label} exited with ${codeDesc}.`,
+    );
+  }
 }
 
 function formatBytes(bytes: number): string {
@@ -118,6 +155,7 @@ function formatBytes(bytes: number): string {
 export class RsiboxSdkClient {
   private readonly opts: RsiboxSdkClientOptions;
   private cachedClient: RsiboxClient | null = null;
+  private clientInit: { generation: number; promise: Promise<RsiboxClient> } | null = null;
   private clientGeneration = 0;
   private readonly codeReadyTimeoutMs: number;
 
@@ -129,10 +167,12 @@ export class RsiboxSdkClient {
   resetClient(): void {
     const prev = this.cachedClient;
     this.cachedClient = null;
+    this.clientInit = null;
     this.clientGeneration += 1;
-    if (prev && typeof prev.close === 'function') {
+    if (prev) {
       void prev.close();
     }
+    this.opts.onClientReset?.();
   }
 
   private createSdkClient(overrides?: Partial<RsiboxClientOptions>): RsiboxClient {
@@ -149,31 +189,70 @@ export class RsiboxSdkClient {
       : new RsiboxClient(clientOpts);
   }
 
-  private async getClient(): Promise<RsiboxClient> {
+  private getClient(): Promise<RsiboxClient> {
     if (this.cachedClient) {
-      return this.cachedClient;
+      return Promise.resolve(this.cachedClient);
+    }
+    const generation = this.clientGeneration;
+    if (this.clientInit && this.clientInit.generation === generation) {
+      return this.clientInit.promise;
     }
     // resetClient() may run (sign-out, key change, project switch) while the API key is
     // being read; never cache a client built from credentials that were reset meanwhile.
-    const generation = this.clientGeneration;
-    const apiKey = (await this.opts.getApiKey())?.trim() || undefined;
-    if (generation !== this.clientGeneration) {
-      throw new RsiboxClientError('CANCELLED', 'Session changed while reading credentials. Retry the operation.');
-    }
-    const client = this.createSdkClient(apiKey ? { apiKey } : undefined);
-    this.cachedClient = client;
-    return client;
+    const promise = (async () => {
+      const apiKey = (await this.opts.getApiKey())?.trim() || undefined;
+      if (generation !== this.clientGeneration) {
+        throw new RsiboxClientError(
+          'CANCELLED',
+          'Session changed while reading credentials. Retry the operation.',
+        );
+      }
+      const client = this.createSdkClient(apiKey ? { apiKey } : undefined);
+      this.cachedClient = client;
+      return client;
+    })().finally(() => {
+      if (this.clientInit?.promise === promise) {
+        this.clientInit = null;
+      }
+    });
+    this.clientInit = { generation, promise };
+    return promise;
   }
 
-  private wrapError(err: unknown, signal?: AbortSignal): RsiboxClientError {
+  private async resolveEffectiveConfig(): Promise<ResolvedConfig> {
+    const baseUrl = this.opts.getApiUrl()?.trim() || undefined;
+    const project = this.opts.getProject()?.trim() || undefined;
+    const apiKey = (await this.opts.getApiKey())?.trim() || undefined;
+    return resolveConfig({
+      ...(baseUrl ? { baseUrl } : {}),
+      ...(apiKey ? { apiKey } : {}),
+      ...(project ? { project } : {}),
+    });
+  }
+
+  async getResolvedProject(): Promise<string | undefined> {
+    try {
+      const cfg = await this.resolveEffectiveConfig();
+      return cfg.project;
+    } catch {
+      return this.opts.getProject()?.trim() || process.env.RSIBOX_PROJECT?.trim() || undefined;
+    }
+  }
+
+  private wrapError(
+    err: unknown,
+    signal?: AbortSignal,
+    opts?: { resetOnAuthError?: boolean },
+  ): RsiboxClientError {
+    const shouldReset = opts?.resetOnAuthError ?? true;
     if (err instanceof RsiboxClientError) {
-      if (err.kind === 'NOT_AUTHENTICATED') {
+      if (shouldReset && err.kind === 'NOT_AUTHENTICATED') {
         this.resetClient();
       }
       return err;
     }
     const kind = classifySdkError(err, Boolean(signal?.aborted));
-    if (kind === 'NOT_AUTHENTICATED') {
+    if (shouldReset && kind === 'NOT_AUTHENTICATED') {
       this.resetClient();
     }
     if (kind === 'CANCELLED') {
@@ -199,11 +278,13 @@ export class RsiboxSdkClient {
     if (!trimmed) {
       throw new RsiboxClientError('NOT_AUTHENTICATED', 'API key cannot be empty.');
     }
+    const client = this.createSdkClient({ apiKey: trimmed, project: undefined });
     try {
-      const client = this.createSdkClient({ apiKey: trimmed, project: undefined });
       return await client.getMe(signal);
     } catch (err) {
-      throw this.wrapError(err, signal);
+      throw this.wrapError(err, signal, { resetOnAuthError: false });
+    } finally {
+      void client.close();
     }
   }
 
@@ -239,7 +320,7 @@ export class RsiboxSdkClient {
   async getProjectOffers(slug?: string, signal?: AbortSignal): Promise<RsiboxProjectOffers> {
     try {
       const client = await this.getClient();
-      let resolvedSlug = slug?.trim() || this.opts.getProject()?.trim() || process.env.RSIBOX_PROJECT?.trim() || '';
+      let resolvedSlug = slug?.trim() || (await this.getResolvedProject()) || '';
       if (!resolvedSlug) {
         const projects = mapProjectList(await client.listProjects(signal));
         const fallback = projects.find((p) => p.slug === 'default') ?? projects[0];
@@ -258,8 +339,30 @@ export class RsiboxSdkClient {
   async listBoxes(signal?: AbortSignal): Promise<RsiboxBox[]> {
     try {
       const client = await this.getClient();
-      const res = await client.listSandboxes({ limit: 200 }, signal);
-      return mapSandboxList(res);
+      const items: SandboxResponse[] = [];
+      const seenIds = new Set<string>();
+      const seenCursors = new Set<string>();
+      let cursor: string | undefined;
+
+      for (let page = 0; page < MAX_LIST_BOXES_PAGES; page++) {
+        const res = await client.listSandboxes(
+          cursor ? { limit: 200, cursor } : { limit: 200 },
+          signal,
+        );
+        for (const item of res.items) {
+          if (item.id && !seenIds.has(item.id)) {
+            seenIds.add(item.id);
+            items.push(item);
+          }
+        }
+        const next = typeof res.next_cursor === 'string' ? res.next_cursor.trim() : '';
+        if (!next || seenCursors.has(next)) {
+          break;
+        }
+        seenCursors.add(next);
+        cursor = next;
+      }
+      return mapSandboxList({ items, next_cursor: null });
     } catch (err) {
       throw this.wrapError(err, signal);
     }
@@ -421,7 +524,16 @@ export class RsiboxSdkClient {
       const execResult = await client.runCommand(
         box.id,
         {
-          cmd: ['sh', '-c', JUPYTER_REMOTE_SCRIPT, 'rsibox-jupyter', String(port), workspace, installMode],
+          cmd: [
+            'sh',
+            '-c',
+            JUPYTER_REMOTE_SCRIPT,
+            'rsibox-jupyter',
+            String(port),
+            workspace,
+            installMode,
+            'server',
+          ],
           user: 'root',
           cwd: '/',
           env: { HOME: '/root', NO_COLOR: '1' },
@@ -440,15 +552,7 @@ export class RsiboxSdkClient {
         reportLine(stderrBuf);
       }
 
-      if (execResult.exitCode !== null && execResult.exitCode !== 0) {
-        const detail = redactSecrets(execResult.stderr.trim());
-        throw new RsiboxClientError(
-          'API_ERROR',
-          detail
-            ? `Jupyter bootstrap exited with code ${execResult.exitCode}: ${detail}`
-            : `Jupyter bootstrap exited with code ${execResult.exitCode}.`,
-        );
-      }
+      assertExecSucceeded(execResult, 'Jupyter bootstrap', { includeStderr: true });
 
       const ready = parseJupyterReadyOutput(execResult.stdout);
       reportLine('Opening private port connection…');
@@ -461,6 +565,26 @@ export class RsiboxSdkClient {
       const url = forward.url;
       const wsUrl = url.replace(/^http:\/\//, 'ws://');
       const region = box.region?.trim() || undefined;
+      let closed = false;
+      const close = () => {
+        closed = true;
+        return forward.close();
+      };
+      const isHealthy = (): boolean => {
+        if (closed) {
+          return false;
+        }
+        try {
+          if (!forward.url) {
+            return false;
+          }
+          forward.check();
+          return true;
+        } catch {
+          return false;
+        }
+      };
+
       this.opts.log(
         `Jupyter server ready: box=${box.id} url=${url} port=${port}${region ? ` region=${region}` : ''}${ready.reused ? ' (reused)' : ''}`,
       );
@@ -474,7 +598,8 @@ export class RsiboxSdkClient {
         ...(region ? { region } : {}),
         workspace,
         created,
-        close: () => forward.close(),
+        close,
+        isHealthy,
       };
     } catch (err) {
       throw this.wrapError(err, signal);
@@ -519,6 +644,10 @@ export class RsiboxSdkClient {
         );
       }
 
+      const remoteFolder = callbacks?.workspace?.trim()
+        ? validateJupyterWorkspace(callbacks.workspace)
+        : undefined;
+
       // Phase 1: install / check VS Code CLI and existing tunnel status
       reportLine('Preparing VS Code…');
       let prepErrBuf = '';
@@ -543,21 +672,13 @@ export class RsiboxSdkClient {
       if (prepErrBuf) {
         reportLine(prepErrBuf);
       }
-      if (prep.exitCode !== null && prep.exitCode !== 0) {
-        const detail = redactSecrets(prep.stderr.trim());
-        throw new RsiboxClientError(
-          'API_ERROR',
-          detail
-            ? `VS Code installation check exited with code ${prep.exitCode}: ${detail}`
-            : `VS Code installation check exited with code ${prep.exitCode}.`,
-        );
-      }
+      assertExecSucceeded(prep, 'VS Code installation check', { includeStderr: true });
 
       const prepared = parseCodePrepareOutput(prep.stdout);
       reportLine('✓ VS Code installed');
 
       if (prepared.tunnel && isCodeTunnelReady(prepared.tunnel)) {
-        return buildCodeEditorLink(prepared.tunnel.name);
+        return buildCodeEditorLink(prepared.tunnel.name, remoteFolder);
       }
       if (prepared.tunnel && prepared.tunnel.has_editor_link === false) {
         throw new RsiboxClientError(
@@ -567,8 +688,18 @@ export class RsiboxSdkClient {
       }
 
       // Phase 2: start tunnel and stream until RSIBOX_CODE_READY is emitted
-      const origin = resolveOrigin(this.opts.getApiUrl()?.trim() || undefined);
-      const tunnelName = computeCodeTunnelName(origin, this.opts.getProject(), box.id);
+      let origin: string;
+      let resolvedProject: string | undefined;
+      try {
+        const cfg = await this.resolveEffectiveConfig();
+        origin = cfg.baseUrl;
+        resolvedProject = cfg.project;
+      } catch {
+        origin = resolveOrigin(this.opts.getApiUrl()?.trim() || undefined);
+        resolvedProject =
+          this.opts.getProject()?.trim() || process.env.RSIBOX_PROJECT?.trim() || undefined;
+      }
+      const tunnelName = computeCodeTunnelName(origin, resolvedProject, box.id);
       reportLine('Connecting to VS Code… It may take some time');
 
       const readyAc = new AbortController();
@@ -644,7 +775,7 @@ export class RsiboxSdkClient {
         reportLine(displayText);
       };
 
-      let serveResult: { exitCode: number | null; stderr: string } | null = null;
+      let serveResult: RunCommandResult | null = null;
       try {
         serveResult = await client.runCommand(
           box.id,
@@ -684,7 +815,7 @@ export class RsiboxSdkClient {
           });
         }
         if (outcome.ready) {
-          return buildCodeEditorLink(outcome.ready.name);
+          return buildCodeEditorLink(outcome.ready.name, remoteFolder);
         }
         if (timeoutSignal.aborted) {
           throw new RsiboxClientError(
@@ -712,17 +843,9 @@ export class RsiboxSdkClient {
         });
       }
       if (outcome.ready) {
-        return buildCodeEditorLink(outcome.ready.name);
+        return buildCodeEditorLink(outcome.ready.name, remoteFolder);
       }
-      if (serveResult.exitCode !== null && serveResult.exitCode !== 0) {
-        const detail = redactSecrets(serveResult.stderr.trim());
-        throw new RsiboxClientError(
-          'API_ERROR',
-          detail
-            ? `VS Code tunnel exited with code ${serveResult.exitCode}: ${detail}`
-            : `VS Code tunnel exited with code ${serveResult.exitCode}.`,
-        );
-      }
+      assertExecSucceeded(serveResult, 'VS Code tunnel', { includeStderr: true });
       throw new RsiboxClientError(
         'API_ERROR',
         'VS Code tunnel exited before confirming an editor connection.',
@@ -744,20 +867,15 @@ export class RsiboxSdkClient {
       const res = await client.packageSet(boxId, pkgSet, {
         signal,
         onStdout: (chunk) => {
-          this.opts.log(chunk.replace(/\r?\n$/, ''));
+          this.opts.log(redactSecrets(chunk.replace(/\r?\n$/, '')));
           onOutput?.(chunk);
         },
         onStderr: (chunk) => {
-          this.opts.log(chunk.replace(/\r?\n$/, ''));
+          this.opts.log(redactSecrets(chunk.replace(/\r?\n$/, '')));
           onOutput?.(chunk);
         },
       });
-      if (res.exitCode !== null && res.exitCode !== 0) {
-        throw new RsiboxClientError(
-          'API_ERROR',
-          `Package-set "${pkgSet}" exited with code ${res.exitCode}.`,
-        );
-      }
+      assertExecSucceeded(res, `Package-set "${pkgSet}"`);
     } catch (err) {
       throw this.wrapError(err, signal);
     }
@@ -773,7 +891,14 @@ export class RsiboxSdkClient {
     this.opts.log(`[sdk] Uploading ${localPath} -> ${boxId}:${remotePath}`);
     try {
       const client = await this.getClient();
-      const [data, stat] = await Promise.all([fs.readFile(localPath), fs.stat(localPath)]);
+      const stat = await fs.stat(localPath);
+      if (!stat.isFile()) {
+        throw new RsiboxClientError(
+          'API_ERROR',
+          `Cannot upload "${localPath}": path is not a regular file.`,
+        );
+      }
+      const data = await fs.readFile(localPath);
       const receipt = await client.uploadFile(boxId, remotePath, data, {
         mode: stat.mode & 0o777,
         filename: path.basename(localPath),
@@ -835,7 +960,7 @@ export class RsiboxSdkClient {
     onOutput?: (chunk: string) => void,
     signal?: AbortSignal,
   ): Promise<{ stdout: string; stderr: string }> {
-    this.opts.log(`[sdk] Executing on ${boxId}: ${command}`);
+    this.opts.log(`[sdk] Executing on ${boxId}: ${redactSecrets(command)}`);
     try {
       const client = await this.getClient();
       const res = await client.runCommand(
@@ -847,21 +972,16 @@ export class RsiboxSdkClient {
         {
           signal,
           onStdout: (chunk) => {
-            this.opts.log(chunk.replace(/\r?\n$/, ''));
+            this.opts.log(redactSecrets(chunk.replace(/\r?\n$/, '')));
             onOutput?.(chunk);
           },
           onStderr: (chunk) => {
-            this.opts.log(chunk.replace(/\r?\n$/, ''));
+            this.opts.log(redactSecrets(chunk.replace(/\r?\n$/, '')));
             onOutput?.(chunk);
           },
         },
       );
-      if (res.exitCode !== null && res.exitCode !== 0) {
-        throw new RsiboxClientError(
-          'API_ERROR',
-          `Command exited with code ${res.exitCode}.`,
-        );
-      }
+      assertExecSucceeded(res, 'Command');
       return { stdout: res.stdout, stderr: res.stderr };
     } catch (err) {
       throw this.wrapError(err, signal);

@@ -153,7 +153,7 @@ describe('RsiboxSdkClient', () => {
     });
 
     const me = await client.verifyApiKey('rsibox_test_key');
-    assert.equal(me.user.email, 'dev@rsibox.ai');
+    assert.equal(me.user?.email, 'dev@rsibox.ai');
 
     const projects = await client.listProjects();
     assert.equal(projects.length, 2);
@@ -274,6 +274,7 @@ describe('RsiboxSdkClient', () => {
             host: '127.0.0.1',
             port: 49123,
             url: 'http://127.0.0.1:49123',
+            check: () => undefined,
             close: async () => {
               closedForward = true;
             },
@@ -293,6 +294,13 @@ describe('RsiboxSdkClient', () => {
     assert.deepEqual(connectedArgs, ['sbx_jup', 8888]);
     assert.equal(Array.isArray(execBody?.cmd), true);
     assert.equal((execBody?.cmd as string[])[2], JUPYTER_REMOTE_SCRIPT);
+    assert.deepEqual((execBody?.cmd as string[]).slice(3), [
+      'rsibox-jupyter',
+      '8888',
+      '/root/workspace',
+      'auto',
+      'server',
+    ]);
     assert.equal(info.boxId, 'sbx_jup');
     assert.equal(info.url, 'http://127.0.0.1:49123');
     assert.equal(info.wsUrl, 'ws://127.0.0.1:49123');
@@ -301,8 +309,11 @@ describe('RsiboxSdkClient', () => {
     assert.equal(info.region, 'us-east-1');
     assert.equal(info.workspace, '/root/workspace');
     assert.equal(info.created, true);
+    assert.ok(info.isHealthy);
+    assert.equal(info.isHealthy(), true);
     await info.close?.();
     assert.equal(closedForward, true);
+    assert.equal(info.isHealthy(), false);
     assert.ok(logs.every((l) => !l.includes(token)));
     assert.ok(progress.every((l) => !l.includes(token)));
   });
@@ -359,6 +370,7 @@ describe('RsiboxSdkClient', () => {
             host: '127.0.0.1',
             port: 49124,
             url: 'http://127.0.0.1:49124',
+            check: () => undefined,
             close: async () => undefined,
           }) as Awaited<ReturnType<RsiboxClient['connectSandboxPort']>>;
         return sdk;
@@ -686,5 +698,336 @@ describe('RsiboxSdkClient', () => {
         return true;
       },
     );
+  });
+
+  it('coalesces parallel cold-start getClient() calls into one RsiboxClient', async () => {
+    let keyReads = 0;
+    let factoryCalls = 0;
+    const client = new RsiboxSdkClient({
+      getApiUrl: () => 'https://rsibox.ai',
+      getApiKey: async () => {
+        keyReads += 1;
+        await new Promise((r) => setTimeout(r, 15));
+        return 'rsibox_cold_key';
+      },
+      getProject: () => 'default',
+      setProject: async () => undefined,
+      log: () => undefined,
+      fetch: async () => jsonResponse({ items: [], next_cursor: null }),
+      clientFactory: (opts) => {
+        factoryCalls += 1;
+        return new RsiboxClient(opts);
+      },
+    });
+
+    await Promise.all([client.listProjects(), client.listBoxes()]);
+    assert.equal(keyReads, 1);
+    assert.equal(factoryCalls, 1);
+  });
+
+  it('invokes onClientReset on resetClient/401, but does not reset active session when verifyApiKey fails with 401', async () => {
+    let resetCalls = 0;
+    const client = new RsiboxSdkClient({
+      getApiUrl: () => 'https://rsibox.ai',
+      getApiKey: async () => 'rsibox_good_key',
+      getProject: () => 'default',
+      setProject: async () => undefined,
+      onClientReset: () => {
+        resetCalls += 1;
+      },
+      log: () => undefined,
+      fetch: async (input, init) => {
+        const auth = new Headers(init?.headers).get('Authorization');
+        if (requestUrl(input).endsWith('/v1/me') && auth === 'Bearer bad_candidate') {
+          return jsonResponse({ error: 'unauthorized', message: 'bad candidate key' }, 401);
+        }
+        return jsonResponse({ items: [] });
+      },
+    });
+
+    await client.listProjects();
+    assert.equal(resetCalls, 0);
+
+    await assert.rejects(
+      () => client.verifyApiKey('bad_candidate'),
+      (err: unknown) => err instanceof RsiboxClientError && err.kind === 'NOT_AUTHENTICATED',
+    );
+    assert.equal(resetCalls, 0);
+
+    client.resetClient();
+    assert.equal(resetCalls, 1);
+  });
+
+  it('paginates listBoxes across next_cursor with deduplication and a bounded page cap', async () => {
+    const cursorsSeen: Array<string | null> = [];
+    const client = new RsiboxSdkClient({
+      getApiUrl: () => 'https://rsibox.ai',
+      getApiKey: async () => 'rsibox_test_key',
+      getProject: () => 'default',
+      setProject: async () => undefined,
+      log: () => undefined,
+      fetch: async (input) => {
+        const u = new URL(requestUrl(input));
+        const cursor = u.searchParams.get('cursor');
+        cursorsSeen.push(cursor);
+        const page = cursor ? Number(cursor.replace('p', '')) : 1;
+        return jsonResponse({
+          items: [
+            makeSandbox({ id: `sbx_${page}`, created_ms: 1000 + page }),
+            makeSandbox({ id: 'sbx_dup', created_ms: 500 }),
+          ],
+          next_cursor: `p${page + 1}`,
+        });
+      },
+    });
+
+    const boxes = await client.listBoxes();
+    assert.equal(cursorsSeen.length, 10);
+    assert.equal(cursorsSeen[0], null);
+    assert.equal(cursorsSeen[1], 'p2');
+    assert.equal(boxes.length, 11); // 10 unique page IDs + 1 deduplicated sbx_dup
+  });
+
+  it('fails instead of succeeding when exec exits with null exitCode, oomKilled, or non-done state', async () => {
+    const cases: Array<{
+      label: string;
+      exec: { state: string; exit_code: number | null; oom_killed: boolean | null };
+      match: RegExp;
+    }> = [
+      { label: 'oom', exec: { state: 'done', exit_code: null, oom_killed: true }, match: /out-of-memory|OOM/i },
+      { label: 'failed', exec: { state: 'failed', exit_code: null, oom_killed: false }, match: /state: failed/i },
+      { label: 'cancelled', exec: { state: 'cancelled', exit_code: null, oom_killed: false }, match: /state: cancelled/i },
+      { label: 'null-code', exec: { state: 'done', exit_code: null, oom_killed: false }, match: /unknown exit code/i },
+    ];
+
+    for (const tc of cases) {
+      const mockFetch: typeof globalThis.fetch = async (input, init) => {
+        const url = requestUrl(input);
+        const method = init?.method ?? 'GET';
+        if (method === 'GET' && url.endsWith('/compute/v1/sandboxes/sbx_1')) {
+          return jsonResponse(makeSandbox({ id: 'sbx_1', state: 'running' }));
+        }
+        if (method === 'POST' && url.endsWith('/compute/v1/sandboxes/sbx_1/exec')) {
+          return jsonResponse({ exec_id: 'ex_1', run_id: 'run_1' });
+        }
+        if (method === 'GET' && url.includes('/compute/v1/execs/ex_1/output')) {
+          return jsonResponse({
+            exec: { exec_id: 'ex_1', run_id: 'run_1', sandbox_id: 'sbx_1', ...tc.exec },
+            stdout: { segments: [], next_since: 0 },
+            stderr: { segments: [], next_since: 0 },
+            output_complete: true,
+          });
+        }
+        return jsonResponse({ error: 'not_found' }, 404);
+      };
+
+      const client = new RsiboxSdkClient({
+        getApiUrl: () => 'https://rsibox.ai',
+        getApiKey: async () => 'rsibox_test_key',
+        getProject: () => 'default',
+        setProject: async () => undefined,
+        log: () => undefined,
+        fetch: mockFetch,
+      });
+
+      await assert.rejects(() => client.execCommand('sbx_1', 'echo hi'), tc.match, `execCommand (${tc.label})`);
+      await assert.rejects(() => client.installPackageSet('sbx_1', 'docker'), tc.match, `installPackageSet (${tc.label})`);
+      await assert.rejects(() => client.startJupyter('sbx_1'), tc.match, `startJupyter (${tc.label})`);
+      await assert.rejects(() => client.openCodeTunnel('sbx_1'), tc.match, `openCodeTunnel (${tc.label})`);
+    }
+  });
+
+  it('reports Jupyter isHealthy false when forward.check() throws', async () => {
+    const token = 'c'.repeat(64);
+    let broken = false;
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = requestUrl(input);
+      const method = init?.method ?? 'GET';
+      if (method === 'GET' && url.endsWith('/compute/v1/sandboxes/sbx_h')) {
+        return jsonResponse(makeSandbox({ id: 'sbx_h', state: 'running' }));
+      }
+      if (method === 'POST' && url.endsWith('/compute/v1/sandboxes/sbx_h/exec')) {
+        return jsonResponse({ exec_id: 'ex_h', run_id: 'run_1' });
+      }
+      if (method === 'GET' && url.includes('/compute/v1/execs/ex_h/output')) {
+        return jsonResponse({
+          exec: { exec_id: 'ex_h', run_id: 'run_1', sandbox_id: 'sbx_h', state: 'done', exit_code: 0, oom_killed: false },
+          stdout: {
+            segments: [{ id: 1, ts_ms: 1, timestamp: '2026-01-01T00:00:00Z', data: `RSIBOX_JUPYTER_READY {"token":"${token}","reused":true}\n` }],
+            next_since: 1,
+          },
+          stderr: { segments: [], next_since: 0 },
+          output_complete: true,
+        });
+      }
+      return jsonResponse({ error: 'not_found' }, 404);
+    };
+
+    const client = new RsiboxSdkClient({
+      getApiUrl: () => 'https://rsibox.ai',
+      getApiKey: async () => 'rsibox_test_key',
+      getProject: () => 'default',
+      setProject: async () => undefined,
+      log: () => undefined,
+      fetch: mockFetch,
+      clientFactory: (opts) => {
+        const sdk = new RsiboxClient(opts);
+        sdk.connectSandboxPort = async () =>
+          ({
+            host: '127.0.0.1',
+            port: 49125,
+            url: 'http://127.0.0.1:49125',
+            check: () => {
+              if (broken) throw new Error('lease renewal failed');
+            },
+            close: async () => undefined,
+          }) as Awaited<ReturnType<RsiboxClient['connectSandboxPort']>>;
+        return sdk;
+      },
+    });
+
+    const info = await client.startJupyter('sbx_h');
+    assert.ok(info.isHealthy);
+    assert.equal(info.isHealthy(), true);
+    broken = true;
+    assert.equal(info.isHealthy(), false);
+  });
+
+  it('rejects uploading non-regular files such as directories', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'rsibox-upload-dir-'));
+    try {
+      const client = new RsiboxSdkClient({
+        getApiUrl: () => 'https://rsibox.ai',
+        getApiKey: async () => 'rsibox_test_key',
+        getProject: () => 'default',
+        setProject: async () => undefined,
+        log: () => undefined,
+        fetch: async () => jsonResponse({}),
+      });
+      await assert.rejects(
+        () => client.uploadFile('sbx_1', tmpDir, '/root/workspace/dir'),
+        /not a regular file/,
+      );
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('redacts secrets logged to Output channel by execCommand and installPackageSet', async () => {
+    const logs: string[] = [];
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = requestUrl(input);
+      const method = init?.method ?? 'GET';
+      if (method === 'GET' && url.endsWith('/compute/v1/sandboxes/sbx_log')) {
+        return jsonResponse(makeSandbox({ id: 'sbx_log', state: 'running' }));
+      }
+      if (method === 'POST' && url.endsWith('/compute/v1/sandboxes/sbx_log/exec')) {
+        return jsonResponse({ exec_id: 'ex_log', run_id: 'run_1' });
+      }
+      if (method === 'GET' && url.includes('/compute/v1/execs/ex_log/output')) {
+        return jsonResponse({
+          exec: { exec_id: 'ex_log', run_id: 'run_1', sandbox_id: 'sbx_log', state: 'done', exit_code: 0, oom_killed: false },
+          stdout: {
+            segments: [{ id: 1, ts_ms: 1, timestamp: '2026-01-01T00:00:00Z', data: 'JUPYTER_TOKEN=top_secret_1 rsibox_live_secret2\n' }],
+            next_since: 1,
+          },
+          stderr: {
+            segments: [{ id: 1, ts_ms: 1, timestamp: '2026-01-01T00:00:00Z', data: 'Proxy-Authorization: Bearer proxy_tok_3\n' }],
+            next_since: 1,
+          },
+          output_complete: true,
+        });
+      }
+      return jsonResponse({ error: 'not_found' }, 404);
+    };
+
+    const client = new RsiboxSdkClient({
+      getApiUrl: () => 'https://rsibox.ai',
+      getApiKey: async () => 'rsibox_test_key',
+      getProject: () => 'default',
+      setProject: async () => undefined,
+      log: (line) => logs.push(line),
+      fetch: mockFetch,
+    });
+
+    await client.execCommand('sbx_log', 'echo token=cmd_secret_0');
+    await client.installPackageSet('sbx_log', 'docker');
+    const joined = logs.join('\n');
+    for (const secret of ['cmd_secret_0', 'top_secret_1', 'rsibox_live_secret2', 'proxy_tok_3']) {
+      assert.equal(joined.includes(secret), false, `expected "${secret}" to be redacted from logs`);
+    }
+  });
+
+  it('uses resolved workspace and RSIBOX_PROJECT slug in openCodeTunnel', async () => {
+    const prevEnvProject = process.env.RSIBOX_PROJECT;
+    process.env.RSIBOX_PROJECT = 'env-project';
+    let serveTunnelArg = '';
+    let execCount = 0;
+
+    try {
+      const mockFetch: typeof globalThis.fetch = async (input, init) => {
+        const url = requestUrl(input);
+        const method = init?.method ?? 'GET';
+        if (method === 'GET' && url.endsWith('/compute/v1/sandboxes/sbx_ws')) {
+          return jsonResponse(makeSandbox({ id: 'sbx_ws', state: 'running' }));
+        }
+        if (method === 'POST' && url.endsWith('/compute/v1/sandboxes/sbx_ws/exec')) {
+          execCount += 1;
+          const body = JSON.parse(bodyText(init)) as { cmd: string[] };
+          if (execCount === 2) {
+            serveTunnelArg = body.cmd[5] ?? '';
+          }
+          return jsonResponse({ exec_id: `ex_${execCount}`, run_id: `run_${execCount}` });
+        }
+        if (method === 'GET' && url.includes('/compute/v1/execs/ex_1/output')) {
+          return jsonResponse({
+            exec: { exec_id: 'ex_1', run_id: 'run_1', sandbox_id: 'sbx_ws', state: 'done', exit_code: 0, oom_killed: false },
+            stdout: {
+              segments: [{ id: 1, ts_ms: 1, timestamp: '2026-01-01T00:00:00Z', data: '{"license_accepted":true,"tunnel":null}\n' }],
+              next_since: 1,
+            },
+            stderr: { segments: [], next_since: 0 },
+            output_complete: true,
+          });
+        }
+        if (method === 'GET' && url.includes('/compute/v1/execs/ex_2/output')) {
+          return jsonResponse({
+            exec: { exec_id: 'ex_2', run_id: 'run_2', sandbox_id: 'sbx_ws', state: 'pending', exit_code: null, oom_killed: null },
+            stdout: {
+              segments: [{ id: 1, ts_ms: 1, timestamp: '2026-01-01T00:00:00Z', data: `RSIBOX_CODE_READY {"name":"${serveTunnelArg}","tunnel":"Connected"}\n` }],
+              next_since: 1,
+            },
+            stderr: { segments: [], next_since: 0 },
+            output_complete: false,
+          });
+        }
+        return jsonResponse({ error: 'not_found' }, 404);
+      };
+
+      const client = new RsiboxSdkClient({
+        getApiUrl: () => 'https://rsibox.ai',
+        getApiKey: async () => 'rsibox_test_key',
+        getProject: () => undefined,
+        setProject: async () => undefined,
+        log: () => undefined,
+        fetch: mockFetch,
+      });
+
+      const link = await client.openCodeTunnel('sbx_ws', { workspace: '/srv/my repo' });
+      assert.equal(
+        link.url,
+        `https://vscode.dev/tunnel/${serveTunnelArg}/srv/my%20repo`,
+      );
+      assert.equal(link.remoteFolder, '/srv/my repo');
+      // Verify tunnel name derived from env-project, not undefined
+      const { computeCodeTunnelName } = await import('../src/parsers');
+      assert.equal(serveTunnelArg, computeCodeTunnelName('https://rsibox.ai', 'env-project', 'sbx_ws'));
+    } finally {
+      if (prevEnvProject === undefined) {
+        delete process.env.RSIBOX_PROJECT;
+      } else {
+        process.env.RSIBOX_PROJECT = prevEnvProject;
+      }
+    }
   });
 });

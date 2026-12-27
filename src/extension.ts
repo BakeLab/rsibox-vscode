@@ -1,3 +1,4 @@
+import * as os from 'node:os';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import {
@@ -18,7 +19,8 @@ import {
   type PackageSetName,
   type RsiboxBox,
 } from './parsers';
-import { RsiboxClientError, RsiboxSdkClient } from './sdkClient';
+import { RsiboxSdkClient } from './sdkClient';
+import { createSessionRefresher, SecretChangeSuppressor } from './sessionRefresh';
 import { RsiboxStatusBar } from './statusBar';
 
 const SECRET_API_KEY = 'rsibox.apiKey';
@@ -37,12 +39,18 @@ export function activate(context: vscode.ExtensionContext): void {
   const log = (line: string) => output.appendLine(line);
 
   const getConfig = () => vscode.workspace.getConfiguration('rsibox');
+  const getDefaultWorkspacePath = () =>
+    getConfig().get<string>('defaultWorkspacePath', '/root/workspace').trim() || '/root/workspace';
+
   const client = new RsiboxSdkClient({
     getApiUrl: () => getConfig().get<string>('apiUrl', ''),
     getApiKey: async () => context.secrets.get(SECRET_API_KEY),
     getProject: () => context.globalState.get<string>(STATE_ACTIVE_PROJECT),
     setProject: async (slug) => {
       await context.globalState.update(STATE_ACTIVE_PROJECT, slug);
+    },
+    onClientReset: () => {
+      jupyterProvider.invalidateAll();
     },
     log,
   });
@@ -53,8 +61,9 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode,
     log,
     getOffers: () => state.offers,
-    getDefaultWorkspace: () => getConfig().get<string>('defaultWorkspacePath', '/root/workspace'),
+    getDefaultWorkspace: getDefaultWorkspacePath,
     onBoxesChanged: () => void refreshAll({ silent: true }),
+    onStartingBoxesChanged: (boxIds) => updateState({ startingJupyterBoxIds: boxIds }),
   });
 
   let state: ControlCenterState = {
@@ -67,14 +76,12 @@ export function activate(context: vscode.ExtensionContext): void {
     creating: false,
     createProgress: '',
     connectingBoxId: null,
+    startingJupyterBoxIds: [],
     lastUpdatedMs: null,
   };
 
   let pollTimer: NodeJS.Timeout | undefined;
-  // Bumped whenever credentials, API origin, or project change. A refresh that started
-  // under an older generation must not publish its (stale) results.
-  let sessionGeneration = 0;
-  let refreshInFlight: { generation: number; promise: Promise<void> } | null = null;
+  const secretSuppressor = new SecretChangeSuppressor();
 
   const updateState = (patch: Partial<ControlCenterState>) => {
     state = { ...state, ...patch };
@@ -109,144 +116,19 @@ export function activate(context: vscode.ExtensionContext): void {
     }, intervalSec * 1000);
   };
 
-  const refreshAll = (options?: { silent?: boolean }): Promise<void> => {
-    if (refreshInFlight) {
-      if (refreshInFlight.generation === sessionGeneration) {
-        return refreshInFlight.promise;
-      }
-      // The in-flight refresh was started with stale credentials/project; its results
-      // will be discarded, so queue a fresh refresh behind it instead of joining it.
-      return refreshInFlight.promise.then(() => refreshAll(options));
-    }
-    const generation = sessionGeneration;
-    const isStale = () => generation !== sessionGeneration;
-    const run = async () => {
-      if (state.status !== 'ready') {
-        client.resetClient();
-      }
-      updateState({ refreshing: true, ...(options?.silent ? {} : { errorMessage: undefined }) });
-      try {
-        const [projects, boxes] = await Promise.all([
-          client.listProjects(),
-          client.listBoxes(),
-        ]);
-        if (isStale()) {
-          updateState({ refreshing: false });
-          return;
-        }
-        let currentProject =
-          context.globalState.get<string>(STATE_ACTIVE_PROJECT) ?? state.currentProject;
-        if (currentProject && projects.length > 0 && !projects.some((p) => p.slug === currentProject)) {
-          currentProject = '';
-          await context.globalState.update(STATE_ACTIVE_PROJECT, undefined);
-          client.resetClient();
-        }
-        if (!currentProject) {
-          currentProject = (projects.find((p) => p.slug === 'default') ?? projects[0])?.slug ?? '';
-        }
-
-        let offers = state.offers;
-        try {
-          offers = await client.getProjectOffers(currentProject || undefined);
-          if (offers.project) {
-            currentProject = offers.project;
-          }
-        } catch (offersErr) {
-          log(
-            `[warn] could not fetch project offers: ${offersErr instanceof Error ? offersErr.message : String(offersErr)}`,
-          );
-        }
-
-        let accountLabel = state.accountLabel;
-        if (!accountLabel || !options?.silent) {
-          try {
-            const me = await client.getMe();
-            accountLabel = accountLabelFromMe(me);
-          } catch {
-            // Non-fatal; keep existing label if /v1/me is temporarily unavailable
-          }
-        }
-
-        if (isStale()) {
-          updateState({ refreshing: false });
-          return;
-        }
-        updateState({
-          status: 'ready',
-          errorMessage: undefined,
-          accountLabel,
-          projects,
-          currentProject,
-          offers,
-          boxes,
-          refreshing: false,
-          lastUpdatedMs: Date.now(),
-        });
-        if (options?.silent) {
-          jupyterProvider.notifyServersChanged();
-        } else {
-          jupyterProvider.invalidateAll();
-        }
-        startPollingIfNeeded();
-      } catch (err) {
-        if (isStale()) {
-          // Failure of a request made with superseded credentials/project; the queued
-          // refresh for the current session will report its own outcome.
-          updateState({ refreshing: false });
-          return;
-        }
-        if (err instanceof RsiboxClientError) {
-          if (err.kind === 'NOT_AUTHENTICATED') {
-            stopPolling();
-            updateState({
-              status: 'not_authenticated',
-              errorMessage: err.message,
-              accountLabel: undefined,
-              boxes: [],
-              projects: [],
-              offers: null,
-              refreshing: false,
-            });
-            return;
-          }
-          log(`[error] ${err.message}`);
-          updateState({
-            status: 'error',
-            errorMessage: err.message,
-            refreshing: false,
-          });
-          return;
-        }
-        const message = err instanceof Error ? err.message : String(err);
-        log(`[error] ${message}`);
-        updateState({
-          status: 'error',
-          errorMessage: message,
-          refreshing: false,
-        });
-      }
-    };
-
-    const promise = run().finally(() => {
-      if (refreshInFlight?.promise === promise) {
-        refreshInFlight = null;
-      }
-    });
-    refreshInFlight = { generation, promise };
-    return promise;
-  };
-
-  /**
-   * Drops everything tied to the current credentials/API origin/project: the cached SDK
-   * client, cached Jupyter connections (which embed server tokens), the account label,
-   * and — via the generation bump — the results of any refresh still in flight.
-   */
-  const invalidateSession = (clear?: Partial<ControlCenterState>) => {
-    sessionGeneration += 1;
-    client.resetClient();
-    jupyterProvider.invalidateAll();
-    updateState({ status: 'loading', accountLabel: undefined, projects: [], boxes: [], offers: null, ...clear });
-  };
+  const { refreshAll, invalidateSession } = createSessionRefresher({
+    client,
+    jupyterProvider,
+    getStoredProject: () => context.globalState.get<string>(STATE_ACTIVE_PROJECT),
+    setStoredProject: async (slug) => {
+      await context.globalState.update(STATE_ACTIVE_PROJECT, slug);
+    },
+    getState: () => state,
+    updateState,
+    startPollingIfNeeded,
+    stopPolling,
+    log,
+  });
 
   const pickBox = async (prompt: string, onlyActive = false): Promise<RsiboxBox | undefined> => {
     if (state.status !== 'ready') {
@@ -314,8 +196,9 @@ export function activate(context: vscode.ExtensionContext): void {
         },
         () => client.verifyApiKey(apiKey),
       );
-      await context.secrets.store(SECRET_API_KEY, apiKey);
-      invalidateSession();
+      await secretSuppressor.run(() => context.secrets.store(SECRET_API_KEY, apiKey));
+      await context.globalState.update(STATE_ACTIVE_PROJECT, undefined);
+      invalidateSession({ currentProject: '' });
       await refreshAll();
       const who = accountLabelFromMe(me) ?? 'RSIBox';
       void vscode.window.showInformationMessage(`Signed in to RSIBox as ${who}.`);
@@ -340,7 +223,7 @@ export function activate(context: vscode.ExtensionContext): void {
       return;
     }
     const hadStoredKey = Boolean(await context.secrets.get(SECRET_API_KEY));
-    await context.secrets.delete(SECRET_API_KEY);
+    await secretSuppressor.run(() => context.secrets.delete(SECRET_API_KEY));
     await context.globalState.update(STATE_ACTIVE_PROJECT, undefined);
     // Clear the previous account's boxes immediately so nothing can act on them while
     // the post-sign-out refresh is running.
@@ -446,14 +329,17 @@ export function activate(context: vscode.ExtensionContext): void {
   };
 
   const notifyDeviceAuth = (prompt: DeviceAuthPrompt): void => {
+    const providerLabel =
+      prompt.verificationUri === 'https://github.com/login/device' ? 'GitHub' : 'Microsoft';
+    const openAction = `Copy Code & Open ${providerLabel}`;
     void vscode.window
       .showInformationMessage(
-        `GitHub authorization required for VS Code tunnel. Code: ${prompt.userCode}`,
-        'Copy Code & Open GitHub',
+        `${providerLabel} authorization required for VS Code tunnel. Open ${prompt.verificationUri} and enter code: ${prompt.userCode}`,
+        openAction,
         'Copy Code',
       )
       .then(async (choice) => {
-        if (choice === 'Copy Code & Open GitHub') {
+        if (choice === openAction) {
           await vscode.env.clipboard.writeText(prompt.userCode);
           await vscode.env.openExternal(vscode.Uri.parse(prompt.verificationUri));
         } else if (choice === 'Copy Code') {
@@ -484,6 +370,7 @@ export function activate(context: vscode.ExtensionContext): void {
     const ac = new AbortController();
     updateState({ connectingBoxId: box.id });
     const displayName = box.name || box.id.slice(0, 12);
+    const workspacePath = getDefaultWorkspacePath();
 
     try {
       const link = await vscode.window.withProgress(
@@ -495,6 +382,7 @@ export function activate(context: vscode.ExtensionContext): void {
         async (progress, token) => {
           token.onCancellationRequested(() => ac.abort());
           return client.openCodeTunnel(box.id, {
+            workspace: workspacePath,
             signal: ac.signal,
             onLine: (line) => progress.report({ message: line }),
             onDeviceAuth: notifyDeviceAuth,
@@ -534,9 +422,6 @@ export function activate(context: vscode.ExtensionContext): void {
         return;
       }
 
-      const workspacePath =
-        getConfig().get<string>('defaultWorkspacePath', '/root/workspace').trim() ||
-        '/root/workspace';
       const remoteUri = vscode.Uri.parse(buildRemoteTunnelUriString(link.tunnelName, workspacePath));
       await vscode.commands.executeCommand('vscode.openFolder', remoteUri, {
         forceNewWindow: true,
@@ -653,7 +538,7 @@ export function activate(context: vscode.ExtensionContext): void {
       return;
     }
     const localPath = picked.fsPath;
-    const defaultRemote = `/root/workspace/${path.basename(localPath)}`;
+    const defaultRemote = path.posix.join(getDefaultWorkspacePath(), path.basename(localPath));
     const remotePath = await vscode.window.showInputBox({
       title: 'Destination Path in Box',
       prompt: 'Enter Unix file path inside the Box',
@@ -693,7 +578,7 @@ export function activate(context: vscode.ExtensionContext): void {
     const remotePath = await vscode.window.showInputBox({
       title: 'Remote File Path in Box',
       prompt: 'Enter Unix file path inside the Box to download',
-      placeHolder: '/root/workspace/output.log',
+      placeHolder: path.posix.join(getDefaultWorkspacePath(), 'output.log'),
     });
     if (!remotePath || !remotePath.trim()) {
       return;
@@ -701,7 +586,7 @@ export function activate(context: vscode.ExtensionContext): void {
     const defaultFileName = path.posix.basename(remotePath.trim()) || 'download';
     const saveUri = await vscode.window.showSaveDialog({
       defaultUri: vscode.Uri.file(
-        path.join(vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? '', defaultFileName),
+        path.join(vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? os.homedir(), defaultFileName),
       ),
       saveLabel: 'Download Here',
     });
@@ -1008,17 +893,24 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration('rsibox.apiUrl')) {
-        invalidateSession();
-        void refreshAll();
+        void (async () => {
+          await context.globalState.update(STATE_ACTIVE_PROJECT, undefined);
+          invalidateSession({ currentProject: '' });
+          await refreshAll();
+        })();
       } else if (e.affectsConfiguration('rsibox.refreshIntervalSeconds')) {
         startPollingIfNeeded();
       }
     }),
     context.secrets.onDidChange((e) => {
-      if (e.key === SECRET_API_KEY) {
-        invalidateSession();
-        void refreshAll({ silent: true });
+      if (e.key !== SECRET_API_KEY) {
+        return;
       }
+      if (secretSuppressor.consumeIfSelf()) {
+        return;
+      }
+      invalidateSession();
+      void refreshAll({ silent: true });
     }),
     vscode.commands.registerCommand('rsibox.refresh', () => refreshAll()),
     vscode.commands.registerCommand('rsibox.login', () => handleLogin()),
@@ -1049,6 +941,11 @@ export function activate(context: vscode.ExtensionContext): void {
     ),
     vscode.commands.registerCommand('rsibox.showOutput', () => output.show(true)),
     { dispose: stopPolling },
+    {
+      dispose: () => {
+        client.resetClient();
+      },
+    },
   );
 
   // Register JupyterServerCollection immediately if a notebook is already open or ms-toolsai.jupyter is active

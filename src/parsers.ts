@@ -12,6 +12,7 @@ import {
 } from '@rsibox/sdk';
 import {
   CODE_READY_PREFIX,
+  DEFAULT_JUPYTER_PORT,
   DEFAULT_JUPYTER_WORKSPACE,
   JUPYTER_READY_PREFIX,
 } from './guestScripts';
@@ -52,12 +53,6 @@ export interface RsiboxAccelerator {
   count: number;
 }
 
-export interface RsiboxTunnel {
-  host?: string;
-  port?: number;
-  tlsPort?: number;
-}
-
 export interface RsiboxBox {
   id: string;
   name: string;
@@ -66,7 +61,6 @@ export interface RsiboxBox {
   stateReasonCode: string | null;
   projectId: string;
   region?: string;
-  tunnels?: RsiboxTunnel[];
   network: string; // 'gateway' | 'none' today; kept open for forward compatibility
   allowedHosts: string[] | null;
   runtime: string;
@@ -120,7 +114,6 @@ export interface CreateBoxInput {
   accelerator?: string;
   acceleratorCount?: number;
   life?: string;
-  region?: string;
   network?: 'gateway' | 'none';
 }
 
@@ -130,7 +123,6 @@ export interface JupyterStartOptions extends CreateBoxInput {
   port?: number;
   workspace?: string;
   noInstall?: boolean;
-  noBrowser?: boolean;
 }
 
 export interface JupyterConnectionInfo {
@@ -138,27 +130,17 @@ export interface JupyterConnectionInfo {
   url: string;
   wsUrl: string;
   token: string;
-  tunnelHost?: string;
   port: number;
   region?: string;
   workspace: string;
   created: boolean;
   close?: () => Promise<void>;
+  isHealthy?: () => boolean;
 }
 
 export type PackageSetName = 'accelerator' | 'docker';
 
 export type RsiboxErrorKind = 'NOT_AUTHENTICATED' | 'CANCELLED' | 'API_ERROR';
-
-export interface TtlInfo {
-  text: string;
-  remainingMs: number | null;
-  totalMs: number | null;
-  pct: number | null;
-  urgency: 'normal' | 'warn' | 'critical' | 'expired' | 'none';
-}
-
-export type CreateSandboxPayload = CreateSandboxRequest & { region?: string };
 
 // Single source of truth for box-state classification; the Control Center webview
 // script receives these lists verbatim so its filtering matches the extension host.
@@ -185,12 +167,8 @@ const TERMINAL_STATES = new Set(TERMINAL_BOX_STATES);
 const PROJECT_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,38}$/;
 const JUPYTER_TOKEN_RE = /^[0-9a-f]{64}$/;
 const CODE_NAME_RE = /^[a-zA-Z0-9_-]{1,64}$/;
-const TUNNEL_HOST_RE =
-  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
-const VSCODE_TUNNEL_URL_RE = /https:\/\/vscode\.dev\/tunnel\/([a-zA-Z0-9_-]{1,64})(\/[^\s]*)?/;
 const CODE_LOG_PREFIX_RE = /^\[[^\]]+\]\s+(info|debug|trace|warn|error)\s+(.*)$/;
 const ACCELERATOR_CLASSES = new Set(['cuda', 'rocm', 'xpu', 'mps']);
-const INGRESS_TLS_PORT = 443;
 
 const trimStr = (v: unknown): string | undefined =>
   typeof v === 'string' && v.trim() ? v.trim() : undefined;
@@ -307,25 +285,6 @@ export function mapSandbox(sbx: NonNullable<Wire<SandboxResponse>>): RsiboxBox {
     : null;
 
   const region = trimStr(sbx.region);
-  const tunnels = Array.isArray(sbx.tunnels)
-    ? sbx.tunnels.flatMap((t): RsiboxTunnel[] => {
-        if (!t) {
-          return [];
-        }
-        const host = trimStr(t.host);
-        const port = finiteNum(t.port) ?? undefined;
-        const tlsPort = finiteNum(t.tls_port) ?? undefined;
-        return host !== undefined || port !== undefined
-          ? [
-              {
-                ...(host ? { host } : {}),
-                ...(port !== undefined ? { port } : {}),
-                ...(tlsPort !== undefined ? { tlsPort } : {}),
-              },
-            ]
-          : [];
-      })
-    : undefined;
 
   return {
     id: sbx.id ?? '',
@@ -335,7 +294,6 @@ export function mapSandbox(sbx: NonNullable<Wire<SandboxResponse>>): RsiboxBox {
     stateReasonCode: sbx.state_reason_code ?? null,
     projectId: sbx.project_id ?? '',
     ...(region ? { region } : {}),
-    ...(tunnels ? { tunnels } : {}),
     network: sbx.network ?? spec?.network ?? 'unknown',
     allowedHosts,
     runtime: spec?.runtime ?? 'unknown',
@@ -474,7 +432,7 @@ export function parseAcceleratorSpec(
   return { model: target.toLowerCase(), count };
 }
 
-export function buildCreateSandboxRequest(input: CreateBoxInput): CreateSandboxPayload {
+export function buildCreateSandboxRequest(input: CreateBoxInput): CreateSandboxRequest {
   const cpu: NonNullable<CreateSandboxRequest['spec']>['cpu'] = {};
   const vcpus = posInt(input.cores);
   if (vcpus !== null) {
@@ -496,17 +454,15 @@ export function buildCreateSandboxRequest(input: CreateBoxInput): CreateSandboxP
     ...(input.network ? { network: input.network } : {}),
   };
 
-  const payload: CreateSandboxPayload = {
+  return {
     ...(input.name?.trim() ? { name: input.name.trim() } : {}),
-    ...(input.region?.trim() ? { region: input.region.trim() } : {}),
     spec,
   };
-  return payload;
 }
 
 export function buildJupyterCreateSandboxRequest(
   opts: JupyterStartOptions | undefined,
-): CreateSandboxPayload {
+): CreateSandboxRequest {
   const accelerator = parseAcceleratorSpec(opts?.accelerator, opts?.acceleratorCount);
   if (accelerator?.class === 'mps') {
     throw new Error('Jupyter requires a Linux sandbox; class=mps is unsupported.');
@@ -518,7 +474,6 @@ export function buildJupyterCreateSandboxRequest(
 
   return {
     name: opts?.name?.trim() || 'jupyter',
-    ...(opts?.region?.trim() ? { region: opts.region.trim() } : {}),
     spec: {
       runtime: 'sandbox-vm',
       network: opts?.network ?? 'gateway',
@@ -534,7 +489,7 @@ export function buildJupyterCreateSandboxRequest(
 }
 
 export function validateJupyterPort(port: number | undefined): number {
-  const resolved = port ?? 8888;
+  const resolved = port ?? DEFAULT_JUPYTER_PORT;
   if (!Number.isInteger(resolved) || resolved < 1 || resolved > 65535) {
     throw new Error(`Jupyter port must be an integer between 1 and 65535 (got ${resolved}).`);
   }
@@ -551,27 +506,6 @@ export function validateJupyterWorkspace(raw: string | undefined): string {
     throw new Error(`Jupyter workspace must be an absolute POSIX path (got "${value}").`);
   }
   return cleaned;
-}
-
-export function validateTunnelHost(host: string): boolean {
-  return Boolean(host) && host.length <= 253 && TUNNEL_HOST_RE.test(host);
-}
-
-export function buildJupyterEndpointUrls(tunnel: {
-  host: string;
-  tls_port?: number;
-}): { url: string; wsUrl: string } {
-  if (!validateTunnelHost(tunnel.host)) {
-    throw new Error(`Invalid tunnel host "${tunnel.host}".`);
-  }
-  const authority =
-    tunnel.tls_port !== undefined && tunnel.tls_port > 0 && tunnel.tls_port !== INGRESS_TLS_PORT
-      ? `${tunnel.host}:${tunnel.tls_port}`
-      : tunnel.host;
-  return {
-    url: `https://${authority}`,
-    wsUrl: `wss://${authority}`,
-  };
 }
 
 export function parseJupyterReadyOutput(raw: string): { token: string; reused: boolean } {
@@ -680,6 +614,16 @@ export function parseCodeReadyLine(line: string): CodeTunnelStatus | null {
   return status;
 }
 
+function encodePosixPathSegments(workspacePath: string): string {
+  const raw = workspacePath.trim() || DEFAULT_JUPYTER_WORKSPACE;
+  const normalized = path.posix.normalize(raw.startsWith('/') ? raw : `/${raw}`);
+  const encoded = normalized
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+  return encoded.startsWith('/') ? encoded : `/${encoded}`;
+}
+
 export function buildCodeEditorLink(
   tunnelName: string,
   remoteFolder: string = DEFAULT_JUPYTER_WORKSPACE,
@@ -687,9 +631,10 @@ export function buildCodeEditorLink(
   if (!CODE_NAME_RE.test(tunnelName)) {
     throw new Error(`Invalid VS Code tunnel name "${tunnelName}".`);
   }
-  const normalizedFolder = remoteFolder.startsWith('/') ? remoteFolder : `/${remoteFolder}`;
+  const raw = remoteFolder.trim() || DEFAULT_JUPYTER_WORKSPACE;
+  const normalizedFolder = path.posix.normalize(raw.startsWith('/') ? raw : `/${raw}`);
   return {
-    url: `https://vscode.dev/tunnel/${tunnelName}${normalizedFolder}`,
+    url: `https://vscode.dev/tunnel/${tunnelName}${encodePosixPathSegments(normalizedFolder)}`,
     tunnelName,
     remoteFolder: normalizedFolder,
   };
@@ -735,70 +680,67 @@ export function isCodeBannerLine(line: string): boolean {
   return prefixes.some((prefix) => line.startsWith(prefix));
 }
 
-export function parseCodeEditorUrl(stdout: string): CodeTunnelLink | null {
-  const match = VSCODE_TUNNEL_URL_RE.exec(stdout);
-  if (!match) {
-    return null;
-  }
-  const tunnelName = match[1] ?? '';
-  const remoteFolder = match[2] || DEFAULT_JUPYTER_WORKSPACE;
-  return {
-    url: match[0],
-    tunnelName,
-    remoteFolder,
-  };
-}
+// Trusted VS Code Remote Tunnel device authorization verification URLs.
+// Any other host/path is rejected to prevent phishing links from guest output.
+const TRUSTED_DEVICE_AUTH_URIS = new Set([
+  'https://github.com/login/device',
+  'https://microsoft.com/devicelogin',
+  'https://login.microsoftonline.com/common/oauth2/deviceauth',
+]);
 
 // Matches VS Code Remote Tunnel & device authorization prompts:
 // 1. Formatted prompt: "Open https://github.com/login/device\nEnter code: ABCD-1234"
 // 2. Raw VS Code tunnel output: "To grant access to the server, please log into https://github.com/login/device and use code ABCD-1234"
-// 3. Single-line device auth prompt: "Open https://rsibox.ai/device and enter code ABCD-1234"
+// 3. Single-line device auth prompt: "Open https://github.com/login/device and enter code ABCD-1234"
 const DEVICE_AUTH_PATTERNS: RegExp[] = [
-  /Open\s+(https:\/\/\S+)[\r\n]+\s*Enter code:\s*([A-Z0-9-]+)/i,
-  /log into\s+(https:\/\/\S+)\s+and use code\s+([A-Z0-9-]+)/i,
-  /Open\s+(https:\/\/\S+)\s+and enter code\s+([A-Z0-9-]+)/i,
+  /Open\s+(https:\/\/\S+)[\r\n]+\s*Enter code:\s*([A-Z0-9-]+)/gi,
+  /log into\s+(https:\/\/\S+)\s+and use code\s+([A-Z0-9-]+)/gi,
+  /Open\s+(https:\/\/\S+)\s+and enter code\s+([A-Z0-9-]+)/gi,
 ];
 
-export function parseDeviceAuthPrompt(text: string): DeviceAuthPrompt | null {
-  for (const pattern of DEVICE_AUTH_PATTERNS) {
-    const [, uri, code] = pattern.exec(text) ?? [];
-    if (uri && code) {
-      return {
-        verificationUri: uri.replace(/[.,;)]+$/, ''),
-        userCode: code.toUpperCase(),
-      };
-    }
+function normalizeTrustedDeviceAuthUri(raw: string): string | null {
+  const cleaned = raw.replace(/[.,;)]+$/, '');
+  let parsed: URL;
+  try {
+    parsed = new URL(cleaned);
+  } catch {
+    return null;
   }
-  return null;
+  if (
+    parsed.protocol !== 'https:' ||
+    parsed.username ||
+    parsed.password ||
+    parsed.search ||
+    parsed.hash
+  ) {
+    return null;
+  }
+  const normalized = `https://${parsed.host.toLowerCase()}${parsed.pathname.replace(/\/+$/, '')}`;
+  return TRUSTED_DEVICE_AUTH_URIS.has(normalized) ? normalized : null;
 }
 
-export function parseLifeToMs(life: string | null | undefined): number | null {
-  if (!life) {
-    return null;
-  }
-  const trimmed = life.trim().toLowerCase();
-  if (!trimmed) {
-    return null;
-  }
-  const tokenRe = /(\d+)\s*(d|h|m|s)/g;
-  let totalMs = 0;
-  let matched = false;
-  let match: RegExpExecArray | null;
-  while ((match = tokenRe.exec(trimmed)) !== null) {
-    matched = true;
-    const value = Number.parseInt(match[1] ?? '', 10);
-    const unit = match[2];
-    if (unit === 'd') {
-      totalMs += value * 86_400_000;
-    } else if (unit === 'h') {
-      totalMs += value * 3_600_000;
-    } else if (unit === 'm') {
-      totalMs += value * 60_000;
-    } else if (unit === 's') {
-      totalMs += value * 1_000;
+export function parseDeviceAuthPrompt(text: string): DeviceAuthPrompt | null {
+  let latest: { index: number; prompt: DeviceAuthPrompt } | null = null;
+  for (const pattern of DEVICE_AUTH_PATTERNS) {
+    for (const match of text.matchAll(pattern)) {
+      const uri = match[1];
+      const code = match[2];
+      if (!uri || !code) {
+        continue;
+      }
+      const verificationUri = normalizeTrustedDeviceAuthUri(uri);
+      if (!verificationUri) {
+        continue;
+      }
+      if (latest === null || match.index >= latest.index) {
+        latest = {
+          index: match.index,
+          prompt: { verificationUri, userCode: code.toUpperCase() },
+        };
+      }
     }
   }
-  return matched && totalMs > 0 ? totalMs : null;
+  return latest?.prompt ?? null;
 }
 
 export function formatDurationMs(ms: number): string {
@@ -823,63 +765,6 @@ export function formatDurationMs(ms: number): string {
   return `${seconds}s`;
 }
 
-export function formatTtl(
-  expiresMs: number | null,
-  life: string | null,
-  state: string,
-  nowMs: number = Date.now(),
-): TtlInfo {
-  if (isTerminalBoxState(state)) {
-    return { text: '—', remainingMs: null, totalMs: null, pct: null, urgency: 'none' };
-  }
-  if (expiresMs === null) {
-    return {
-      text: life ? `${life} (pending)` : 'Unlimited',
-      remainingMs: null,
-      totalMs: parseLifeToMs(life),
-      pct: null,
-      urgency: 'none',
-    };
-  }
-  const remainingMs = expiresMs - nowMs;
-  const totalMs = parseLifeToMs(life);
-  if (remainingMs <= 0) {
-    return {
-      text: 'Expired',
-      remainingMs: 0,
-      totalMs,
-      pct: 0,
-      urgency: 'expired',
-    };
-  }
-  const pct =
-    totalMs !== null && totalMs > 0 ? Math.max(0, Math.min(100, (remainingMs / totalMs) * 100)) : null;
-  let urgency: TtlInfo['urgency'] = 'normal';
-  if (remainingMs < 5 * 60_000) {
-    urgency = 'critical';
-  } else if (remainingMs < 15 * 60_000) {
-    urgency = 'warn';
-  }
-  return {
-    text: formatDurationMs(remainingMs),
-    remainingMs,
-    totalMs,
-    pct,
-    urgency,
-  };
-}
-
-export function formatMemoryMb(mb: number | null | undefined): string {
-  if (mb === null || mb === undefined || !Number.isFinite(mb) || mb <= 0) {
-    return '—';
-  }
-  if (mb >= 1024) {
-    const gib = mb / 1024;
-    return Number.isInteger(gib) ? `${gib} GiB` : `${gib.toFixed(1)} GiB`;
-  }
-  return `${mb} MiB`;
-}
-
 export function formatAccelerator(acc: RsiboxAccelerator | null | undefined): string | null {
   if (!acc) {
     return null;
@@ -892,15 +777,27 @@ export function formatAccelerator(acc: RsiboxAccelerator | null | undefined): st
   return `${label} ×${acc.count}`;
 }
 
-export function hasBoxTunnelPort(box: RsiboxBox, port: number): boolean {
-  return Boolean(box.tunnels?.some((t) => t.port === port));
-}
-
-export function redactSecrets(text: string): string {
-  return text
-    .replace(/([?&]token=)[^&\s"']+/gi, '$1<redacted>')
-    .replace(/("token"\s*:\s*")[^"]+(")/gi, '$1<redacted>$2')
-    .replace(/(Authorization:\s*(?:token|Bearer)\s+)\S+/gi, '$1<redacted>');
+export function redactSecrets(
+  text: string,
+  extraSecrets?: readonly (string | null | undefined)[],
+): string {
+  let out = text;
+  if (extraSecrets && extraSecrets.length > 0) {
+    const secrets = [
+      ...new Set(extraSecrets.filter((s): s is string => typeof s === 'string' && s.length > 0)),
+    ].sort((a, b) => b.length - a.length);
+    for (const secret of secrets) {
+      out = out.replaceAll(secret, '<redacted>');
+    }
+  }
+  return out
+    .replace(/(\bJUPYTER_TOKEN\s*=\s*)(["'])[^"']+\2/gi, '$1$2<redacted>$2')
+    .replace(/(\bJUPYTER_TOKEN\s*=\s*)[^\s"'&;]+/gi, '$1<redacted>')
+    .replace(/(\btoken\s*=\s*)(["'])[^"']+\2/gi, '$1$2<redacted>$2')
+    .replace(/(\btoken\s*=\s*)[^\s&"'`;,)\]}]+/gi, '$1<redacted>')
+    .replace(/((["'])(?:(?:access|refresh|renew)_)?token\2\s*:\s*)(["'])[^"']+\3/gi, '$1$3<redacted>$3')
+    .replace(/((?:Proxy-)?Authorization:\s*(?:token|Bearer|Basic)\s+)\S+/gi, '$1<redacted>')
+    .replace(/\b(?:rsibox|rsi)_(?!sdk\b)[A-Za-z0-9._-]{3,}/g, '<redacted>');
 }
 
 export function isBoxCodeCompatible(box: RsiboxBox): { ok: boolean; reason?: string } {
@@ -954,6 +851,5 @@ export function buildRemoteTunnelUriString(
   tunnelName: string,
   workspacePath: string = DEFAULT_JUPYTER_WORKSPACE,
 ): string {
-  const normalized = workspacePath.startsWith('/') ? workspacePath : `/${workspacePath}`;
-  return `vscode-remote://tunnel+${tunnelName}${normalized}`;
+  return `vscode-remote://tunnel+${encodeURIComponent(tunnelName)}${encodePosixPathSegments(workspacePath)}`;
 }

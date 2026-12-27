@@ -4,10 +4,9 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { describe, it } from 'node:test';
-import { JUPYTER_REMOTE_SCRIPT } from '../src/guestScripts';
+import { CODE_REMOTE_SCRIPT, JUPYTER_REMOTE_SCRIPT } from '../src/guestScripts';
 
-// Shell scripts that are shipped inside the extension and executed in the Box via
-// `sh -c`. The VS Code tunnel bootstrap (CODE_REMOTE_SCRIPT) is Python and not covered here.
+// Shell scripts that are shipped inside the extension and executed in the Box via `sh -c`.
 const SHELL_SCRIPTS: Record<string, string> = {
   'jupyter-bootstrap.sh': JUPYTER_REMOTE_SCRIPT,
 };
@@ -27,7 +26,7 @@ function withScriptFile(name: string, body: string, fn: (file: string) => void):
   }
 }
 
-describe('guest shell scripts', () => {
+describe('guest scripts', () => {
   for (const [name, body] of Object.entries(SHELL_SCRIPTS)) {
     it(`${name} parses with sh -n`, () => {
       withScriptFile(name, body, (file) => {
@@ -50,4 +49,12 @@ describe('guest shell scripts', () => {
       },
     );
   }
+
+  it('CODE_REMOTE_SCRIPT compiles cleanly with python3 -m py_compile and handles KeyError', () => {
+    assert.match(CODE_REMOTE_SCRIPT, /\bKeyError\b/);
+    withScriptFile('code-remote.py', CODE_REMOTE_SCRIPT, (file) => {
+      const res = spawnSync('python3', ['-m', 'py_compile', file], { encoding: 'utf8' });
+      assert.equal(res.status, 0, `python3 -m py_compile failed:\n${res.stdout}${res.stderr}`);
+    });
+  });
 });

@@ -109,6 +109,8 @@ describe('parseCreateBoxInput', () => {
       network: 'none',
     });
     assert.deepEqual(parseCreateBoxInput({ name: '   ' }), {});
+    // Unknown fields such as deprecated `region` are dropped rather than forwarded.
+    assert.deepEqual(parseCreateBoxInput({ cores: 2, region: 'us-east-1' }), { cores: 2 });
   });
 
   it('rejects wrong types, non-finite numbers, and unexpected enum values', () => {
@@ -125,7 +127,6 @@ describe('parseCreateBoxInput', () => {
       { life: '4 hours' },
       { life: '' },
       { network: 'host' },
-      { region: '../etc' },
       { name: 42 },
     ];
     for (const payload of bad) {
