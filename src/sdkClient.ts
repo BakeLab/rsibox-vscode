@@ -1,3 +1,4 @@
+import { spawn as spawnChild, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { writeAll } from './fileWrites';
 import * as fs from 'node:fs/promises';
@@ -102,7 +103,206 @@ export interface RsiboxSdkClientOptions {
   onClientReset?: () => void;
   fetch?: typeof globalThis.fetch;
   clientFactory?: (opts: RsiboxClientOptions) => RsiboxClient;
+  cliBinary?: string;
+  spawnProcess?: typeof spawnChild;
   codeReadyTimeoutMs?: number;
+}
+
+interface PortForwardHandle {
+  readonly url: string;
+  check(): void;
+  close(): Promise<void>;
+}
+
+const LOOPBACK_HTTP_URL_RE = /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})$/;
+const P2P_CLI_START_TIMEOUT_MS = 25_000;
+
+class CliUnsupportedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CliUnsupportedError';
+  }
+}
+
+function openP2PCliForward(
+  cliBin: string,
+  spawnFn: typeof spawnChild,
+  boxId: string,
+  port: number,
+  env: NodeJS.ProcessEnv,
+  signal: AbortSignal | undefined,
+): Promise<PortForwardHandle> {
+  return new Promise<PortForwardHandle>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(abortReason(signal));
+      return;
+    }
+    const args = [
+      'box',
+      'port-forward',
+      boxId,
+      `0:${port}`,
+      '--expose',
+      '--transport',
+      'auto',
+      '--json',
+      '--connect-timeout',
+      '20s',
+    ];
+    let child: ChildProcess;
+    try {
+      child = spawnFn(cliBin, args, {
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        shell: false,
+      });
+    } catch (err) {
+      reject(err instanceof Error ? err : new Error(String(err)));
+      return;
+    }
+
+    let settled = false;
+    let closed = false;
+    let url = '';
+    let bgError: Error | null = null;
+    let stdoutBuf = '';
+    const stderrLines: string[] = [];
+
+    const closeChild = async (): Promise<void> => {
+      if (closed) {
+        return;
+      }
+      closed = true;
+      if (child.exitCode !== null || child.signalCode !== null) {
+        return;
+      }
+      await new Promise<void>((done) => {
+        const killTimer = setTimeout(() => {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+          done();
+        }, 2000);
+        child.once('exit', () => {
+          clearTimeout(killTimer);
+          done();
+        });
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          clearTimeout(killTimer);
+          done();
+        }
+      });
+    };
+
+    const failStart = (err: Error) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(startTimer);
+      signal?.removeEventListener('abort', onAbort);
+      void closeChild();
+      reject(err);
+    };
+
+    const onAbort = () => failStart(abortReason(signal));
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    const startTimer = setTimeout(() => {
+      failStart(new Error('Timed out waiting for rsibox P2P port-forward listener.'));
+    }, P2P_CLI_START_TIMEOUT_MS);
+
+    child.stderr?.setEncoding('utf8');
+    child.stderr?.on('data', (chunk: string) => {
+      for (const line of chunk.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (trimmed && stderrLines.length < 32) {
+          stderrLines.push(trimmed);
+        }
+      }
+    });
+
+    child.stdout?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk: string) => {
+      if (settled) {
+        return;
+      }
+      stdoutBuf += chunk;
+      const nl = stdoutBuf.indexOf('\n');
+      if (nl === -1) {
+        return;
+      }
+      const firstLine = stdoutBuf.slice(0, nl).trim();
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(firstLine);
+      } catch (err) {
+        failStart(new Error(`Invalid P2P port-forward JSON: ${String(err)}`));
+        return;
+      }
+      const rawUrl =
+        parsed !== null && typeof parsed === 'object'
+          ? (parsed as Record<string, unknown>).url
+          : undefined;
+      const match = typeof rawUrl === 'string' ? LOOPBACK_HTTP_URL_RE.exec(rawUrl) : null;
+      const localPort = match ? Number(match[1]) : 0;
+      if (!match || localPort < 1 || localPort > 65535) {
+        failStart(new Error(`Invalid P2P port-forward loopback URL: ${String(rawUrl)}`));
+        return;
+      }
+      url = rawUrl as string;
+      settled = true;
+      clearTimeout(startTimer);
+      signal?.removeEventListener('abort', onAbort);
+      resolve({
+        get url() {
+          return closed ? '' : url;
+        },
+        check() {
+          if (bgError) {
+            throw bgError;
+          }
+        },
+        close: closeChild,
+      });
+    });
+
+    child.on('error', (err: NodeJS.ErrnoException) => {
+      if (!settled) {
+        if (err.code === 'ENOENT' || err.code === 'EACCES') {
+          failStart(new CliUnsupportedError(err.message));
+        } else {
+          failStart(err);
+        }
+      } else if (!closed) {
+        bgError = err;
+      }
+    });
+
+    child.on('exit', (code) => {
+      const detail = redactSecrets(stderrLines.join(' | '));
+      if (!settled) {
+        const lower = detail.toLowerCase();
+        if (lower.includes('unknown flag') || lower.includes('unknown command')) {
+          failStart(new CliUnsupportedError(detail));
+        } else {
+          failStart(
+            new Error(
+              `rsibox P2P port-forward exited early (code ${code ?? 'null'})${detail ? `: ${detail}` : ''}`,
+            ),
+          );
+        }
+      } else if (!closed && code !== 0) {
+        bgError = new Error(
+          `rsibox P2P port-forward exited with code ${code ?? 'null'}${detail ? `: ${detail}` : ''}`,
+        );
+      }
+    });
+  });
 }
 
 const MAX_LIST_BOXES_PAGES = 10;
@@ -555,8 +755,7 @@ export class RsiboxSdkClient {
       assertExecSucceeded(execResult, 'Jupyter bootstrap', { includeStderr: true });
 
       const ready = parseJupyterReadyOutput(execResult.stdout);
-      reportLine('Opening private port connection…');
-      const forward = await client.connectSandboxPort(box.id, port);
+      const forward = await this.openJupyterForward(client, box.id, port, reportLine, signal);
       if (signal?.aborted) {
         await forward.close();
         throw abortReason(signal);
@@ -604,6 +803,56 @@ export class RsiboxSdkClient {
     } catch (err) {
       throw this.wrapError(err, signal);
     }
+  }
+
+  private async openJupyterForward(
+    client: RsiboxClient,
+    boxId: string,
+    port: number,
+    reportLine: (line: string) => void,
+    signal: AbortSignal | undefined,
+  ): Promise<PortForwardHandle> {
+    let supportsP2P = false;
+    try {
+      const health = await client.computeHealth(signal);
+      supportsP2P = Array.isArray(health.sandbox_features) && health.sandbox_features.includes('p2p_sessions');
+    } catch {
+      supportsP2P = false;
+    }
+    if (supportsP2P) {
+      reportLine('Opening direct P2P port connection…');
+      const env: NodeJS.ProcessEnv = { ...process.env };
+      const apiUrl = this.opts.getApiUrl()?.trim();
+      const project = this.opts.getProject()?.trim();
+      const apiKey = (await this.opts.getApiKey())?.trim();
+      if (apiUrl) {
+        env.RSIBOX_API_URL = apiUrl;
+      }
+      if (project) {
+        env.RSIBOX_PROJECT = project;
+      }
+      if (apiKey) {
+        env.RSIBOX_API_KEY = apiKey;
+      }
+      try {
+        return await openP2PCliForward(
+          this.opts.cliBinary ?? 'rsibox',
+          this.opts.spawnProcess ?? spawnChild,
+          boxId,
+          port,
+          env,
+          signal,
+        );
+      } catch (err) {
+        if (!(err instanceof CliUnsupportedError)) {
+          throw err;
+        }
+        reportLine('rsibox CLI with P2P support not found; falling back to private port connection…');
+      }
+    } else {
+      reportLine('Opening private port connection…');
+    }
+    return client.connectSandboxPort(boxId, port);
   }
 
   async openCodeTunnel(boxId: string, callbacks?: CodeTunnelCallbacks): Promise<CodeTunnelLink> {
