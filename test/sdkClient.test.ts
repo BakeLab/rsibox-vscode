@@ -4,7 +4,7 @@ import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { describe, it } from 'node:test';
-import type { SandboxResponse } from '@rsibox/sdk';
+import { RsiboxClient, type SandboxResponse } from '@rsibox/sdk';
 import { CODE_REMOTE_SCRIPT, JUPYTER_REMOTE_SCRIPT } from '../src/guestScripts';
 import type { DeviceAuthPrompt } from '../src/parsers';
 import { RsiboxClientError, RsiboxSdkClient } from '../src/sdkClient';
@@ -192,13 +192,14 @@ describe('RsiboxSdkClient', () => {
     assert.match(stopSummary, /sbx_new/);
   });
 
-  it('provisions a new Jupyter sandbox with ingress, polls tunnel readiness, runs guest bootstrap, and never logs tokens', async () => {
+  it('provisions a new Jupyter sandbox over SDK private port, runs guest bootstrap, and never logs tokens', async () => {
     const token = 'f'.repeat(64);
     const logs: string[] = [];
     const progress: string[] = [];
     let createBody: Record<string, unknown> | undefined;
     let execBody: Record<string, unknown> | undefined;
-    let getSandboxCalls = 0;
+    let connectedArgs: [string, number] | undefined;
+    let closedForward = false;
 
     const mockFetch: typeof globalThis.fetch = async (input, init) => {
       const url = requestUrl(input);
@@ -215,44 +216,22 @@ describe('RsiboxSdkClient', () => {
               cpu: { vcpus: 2, memory_mb: 4096 },
               disk_mb: 51200,
               network: 'gateway',
-              ingress: { ports: [8888], allow_cidrs: ['0.0.0.0/0'] },
             },
           }),
         );
       }
       if (method === 'GET' && url.includes('/compute/v1/sandboxes/sbx_jup/wait')) {
-        // Running, but tunnel not yet populated -> triggers resolveJupyterTunnel polling
-        return jsonResponse(
-          makeSandbox({
-            id: 'sbx_jup',
-            name: 'nb-h100',
-            state: 'running',
-            tunnels: [],
-            spec: {
-              runtime: 'sandbox-vm',
-              cpu: { vcpus: 2, memory_mb: 4096 },
-              disk_mb: 51200,
-              network: 'gateway',
-              ingress: { ports: [8888], allow_cidrs: ['0.0.0.0/0'] },
-            },
-          }),
-        );
-      }
-      if (method === 'GET' && url.endsWith('/compute/v1/sandboxes/sbx_jup')) {
-        getSandboxCalls += 1;
         return jsonResponse(
           makeSandbox({
             id: 'sbx_jup',
             name: 'nb-h100',
             state: 'running',
             region: 'us-east-1',
-            tunnels: [{ host: 'jup-sbx.rsibox.ai', port: 8888, tls_port: 443 }],
             spec: {
               runtime: 'sandbox-vm',
               cpu: { vcpus: 2, memory_mb: 4096 },
               disk_mb: 51200,
               network: 'gateway',
-              ingress: { ports: [8888], allow_cidrs: ['0.0.0.0/0'] },
             },
           }),
         );
@@ -287,8 +266,21 @@ describe('RsiboxSdkClient', () => {
       setProject: async () => undefined,
       log: (line) => logs.push(line),
       fetch: mockFetch,
-      tunnelPollIntervalMs: 5,
-      tunnelWaitTimeoutMs: 1000,
+      clientFactory: (opts) => {
+        const sdk = new RsiboxClient(opts);
+        sdk.connectSandboxPort = async (sandboxId: string, port: number) => {
+          connectedArgs = [sandboxId, port];
+          return {
+            host: '127.0.0.1',
+            port: 49123,
+            url: 'http://127.0.0.1:49123',
+            close: async () => {
+              closedForward = true;
+            },
+          } as Awaited<ReturnType<RsiboxClient['connectSandboxPort']>>;
+        };
+        return sdk;
+      },
     });
 
     const info = await client.startJupyter(
@@ -297,31 +289,61 @@ describe('RsiboxSdkClient', () => {
       { onLine: (l) => progress.push(l) },
     );
 
-    assert.equal(getSandboxCalls, 1);
-    assert.deepEqual((createBody?.spec as Record<string, unknown>).ingress, {
-      ports: [8888],
-      allow_cidrs: ['0.0.0.0/0'],
-    });
+    assert.equal((createBody?.spec as Record<string, unknown>).ingress, undefined);
+    assert.deepEqual(connectedArgs, ['sbx_jup', 8888]);
     assert.equal(Array.isArray(execBody?.cmd), true);
     assert.equal((execBody?.cmd as string[])[2], JUPYTER_REMOTE_SCRIPT);
-    assert.deepEqual(info, {
-      boxId: 'sbx_jup',
-      url: 'https://jup-sbx.rsibox.ai',
-      wsUrl: 'wss://jup-sbx.rsibox.ai',
-      token,
-      tunnelHost: 'jup-sbx.rsibox.ai',
-      port: 8888,
-      region: 'us-east-1',
-      workspace: '/root/workspace',
-      created: true,
-    });
+    assert.equal(info.boxId, 'sbx_jup');
+    assert.equal(info.url, 'http://127.0.0.1:49123');
+    assert.equal(info.wsUrl, 'ws://127.0.0.1:49123');
+    assert.equal(info.token, token);
+    assert.equal(info.port, 8888);
+    assert.equal(info.region, 'us-east-1');
+    assert.equal(info.workspace, '/root/workspace');
+    assert.equal(info.created, true);
+    await info.close?.();
+    assert.equal(closedForward, true);
     assert.ok(logs.every((l) => !l.includes(token)));
     assert.ok(progress.every((l) => !l.includes(token)));
   });
 
-  it('rejects attaching Jupyter to a Box without ingress port 8888', async () => {
-    const mockFetch: typeof globalThis.fetch = async () =>
-      jsonResponse(makeSandbox({ id: 'sbx_no_ingress', state: 'running', tunnels: [] }));
+  it('attaches Jupyter to an existing network=none Box without public ingress', async () => {
+    const token = 'e'.repeat(64);
+    const mockFetch: typeof globalThis.fetch = async (input, init) => {
+      const url = requestUrl(input);
+      const method = init?.method ?? 'GET';
+      if (method === 'GET' && url.endsWith('/compute/v1/sandboxes/sbx_private')) {
+        return jsonResponse(
+          makeSandbox({
+            id: 'sbx_private',
+            state: 'running',
+            network: 'none',
+            tunnels: [],
+            spec: {
+              runtime: 'sandbox-vm',
+              cpu: { vcpus: 2, memory_mb: 4096 },
+              disk_mb: 51200,
+              network: 'none',
+            },
+          }),
+        );
+      }
+      if (method === 'POST' && url.endsWith('/compute/v1/sandboxes/sbx_private/exec')) {
+        return jsonResponse({ exec_id: 'ex_priv', run_id: 'run_2' });
+      }
+      if (method === 'GET' && url.includes('/compute/v1/execs/ex_priv/output')) {
+        return jsonResponse({
+          exec: { exec_id: 'ex_priv', run_id: 'run_2', sandbox_id: 'sbx_private', state: 'done', exit_code: 0, oom_killed: false },
+          stdout: {
+            segments: [{ id: 1, ts_ms: 1, timestamp: '2026-01-01T00:00:00Z', data: `RSIBOX_JUPYTER_READY {"token":"${token}","reused":true}\n` }],
+            next_since: 1,
+          },
+          stderr: { segments: [], next_since: 0 },
+          output_complete: true,
+        });
+      }
+      return jsonResponse({ error: 'not_found', message: `unexpected ${method} ${url}` }, 404);
+    };
 
     const client = new RsiboxSdkClient({
       getApiUrl: () => 'https://rsibox.ai',
@@ -330,16 +352,23 @@ describe('RsiboxSdkClient', () => {
       setProject: async () => undefined,
       log: () => undefined,
       fetch: mockFetch,
+      clientFactory: (opts) => {
+        const sdk = new RsiboxClient(opts);
+        sdk.connectSandboxPort = async () =>
+          ({
+            host: '127.0.0.1',
+            port: 49124,
+            url: 'http://127.0.0.1:49124',
+            close: async () => undefined,
+          }) as Awaited<ReturnType<RsiboxClient['connectSandboxPort']>>;
+        return sdk;
+      },
     });
 
-    await assert.rejects(
-      () => client.startJupyter('sbx_no_ingress'),
-      (err: unknown) => {
-        assert.ok(err instanceof RsiboxClientError);
-        assert.match(err.message, /does not expose ingress port 8888/);
-        return true;
-      },
-    );
+    const info = await client.startJupyter('sbx_private', { noInstall: true });
+    assert.equal(info.boxId, 'sbx_private');
+    assert.equal(info.url, 'http://127.0.0.1:49124');
+    assert.equal(info.created, false);
   });
 
   it('opens VS Code Remote Tunnel: streams GitHub device auth and returns immediately on RSIBOX_CODE_READY', async () => {
@@ -375,7 +404,7 @@ describe('RsiboxSdkClient', () => {
         servePollCount += 1;
         if (servePollCount === 1) {
           return jsonResponse({
-            exec: { exec_id: 'ex_serve', run_id: 'run_2', sandbox_id: 'sbx_code', state: 'running', exit_code: null, oom_killed: null },
+            exec: { exec_id: 'ex_serve', run_id: 'run_2', sandbox_id: 'sbx_code', state: 'pending', exit_code: null, oom_killed: null },
             stdout: {
               segments: [
                 {
@@ -392,7 +421,7 @@ describe('RsiboxSdkClient', () => {
           });
         }
         return jsonResponse({
-          exec: { exec_id: 'ex_serve', run_id: 'run_2', sandbox_id: 'sbx_code', state: 'running', exit_code: null, oom_killed: null },
+          exec: { exec_id: 'ex_serve', run_id: 'run_2', sandbox_id: 'sbx_code', state: 'pending', exit_code: null, oom_killed: null },
           stdout: {
             segments: [
               {
@@ -489,7 +518,7 @@ describe('RsiboxSdkClient', () => {
       const localUpload = path.join(tmpDir, 'hello.txt');
       const localDownload = path.join(tmpDir, 'downloaded.txt');
       const localBadDownload = path.join(tmpDir, 'corrupt.txt');
-      const payload = new TextEncoder().encode('hello direct-first rsibox!');
+      const payload = new TextEncoder().encode('hello direct-first rsibox!'.repeat(3000));
       const digest = createHash('sha256').update(payload).digest('hex');
       await fs.writeFile(localUpload, payload);
 

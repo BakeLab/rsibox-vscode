@@ -4,8 +4,6 @@ export const CODE_READY_PREFIX = 'RSIBOX_CODE_READY ';
 export const DEFAULT_JUPYTER_PORT = 8888;
 export const DEFAULT_JUPYTER_WORKSPACE = '/root/workspace';
 export const JUPYTER_BOOTSTRAP_TIMEOUT_S = 600;
-export const JUPYTER_TUNNEL_WAIT_MS = 15_000;
-export const JUPYTER_TUNNEL_POLL_MS = 500;
 
 export const CODE_PREPARE_TIMEOUT_S = 300;
 // Keep the remote tunnel exec alive for the full lifetime of the Box (INT4 max seconds).
@@ -159,21 +157,26 @@ export const JUPYTER_REMOTE_SCRIPT = [
   '    exit 1',
   '  fi',
   '  echo "Installing jupyter-server and ipykernel..." >&2',
-  '  mkdir -p "$(dirname "$VENV_DIR")"',
-  '  if command -v uv >/dev/null 2>&1; then',
-  '    uv venv "$VENV_DIR" >&2',
-  '    uv pip install --python "$VENV_DIR/bin/python" jupyter-server ipykernel >&2',
-  '  elif command -v python3 >/dev/null 2>&1; then',
-  '    if python3 -m venv "$VENV_DIR" >&2 2>/dev/null; then',
-  '      "$VENV_DIR/bin/pip" install --no-cache-dir jupyter-server ipykernel >&2',
-  '    elif command -v pip3 >/dev/null 2>&1; then',
-  '      pip3 install --break-system-packages --no-cache-dir jupyter-server ipykernel >&2',
-  '    else',
-  '      python3 -m pip install --break-system-packages --no-cache-dir jupyter-server ipykernel >&2',
-  '    fi',
+  '  if [ -f /etc/arch-release ] && command -v pacman >/dev/null 2>&1; then',
+  '    pacman -Sy --noconfirm >&2',
+  '    pacman -S --needed --noconfirm -- jupyter-server python-ipykernel >&2',
   '  else',
-  '    echo "Neither uv nor python3 is installed in this Box; cannot install jupyter-server" >&2',
-  '    exit 1',
+  '    mkdir -p "$(dirname "$VENV_DIR")"',
+  '    if command -v uv >/dev/null 2>&1; then',
+  '      uv venv "$VENV_DIR" >&2',
+  '      uv pip install --python "$VENV_DIR/bin/python" jupyter-server ipykernel >&2',
+  '    elif command -v python3 >/dev/null 2>&1; then',
+  '      if python3 -m venv "$VENV_DIR" >&2 2>/dev/null; then',
+  '        "$VENV_DIR/bin/pip" install --no-cache-dir jupyter-server ipykernel >&2',
+  '      elif command -v pip3 >/dev/null 2>&1; then',
+  '        pip3 install --break-system-packages --no-cache-dir jupyter-server ipykernel >&2',
+  '      else',
+  '        python3 -m pip install --break-system-packages --no-cache-dir jupyter-server ipykernel >&2',
+  '      fi',
+  '    else',
+  '      echo "Neither uv nor python3 is installed in this Box; cannot install jupyter-server" >&2',
+  '      exit 1',
+  '    fi',
   '  fi',
   '  if ! find_jupyter; then',
   '    echo "jupyter-server and ipykernel installation completed, but jupyter-server could not be located" >&2',
@@ -212,6 +215,7 @@ export const JUPYTER_REMOTE_SCRIPT = [
   '    --ServerApp.port_retries=0 \\',
   '    --ServerApp.open_browser=False \\',
   '    --ServerApp.allow_remote_access=True \\',
+  '    --ServerApp.allow_root=True \\',
   '    --ServerApp.websocket_ping_interval=30000 \\',
   '    "--ServerApp.root_dir=$WORKSPACE" \\',
   '    --ServerApp.disable_check_xsrf=False',
