@@ -10,5 +10,6 @@ esbuild*.mjs
 *.vsix
 .gitignore
 .gitmodules
+package-lock.json
 **/*.ts
 **/*.map

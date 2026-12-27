@@ -29,6 +29,7 @@ export interface ControlCenterState {
   creating: boolean;
   createProgress: string;
   connectingBoxId: string | null;
+  startingJupyterBoxIds: string[];
   lastUpdatedMs: number | null;
 }
 
@@ -44,6 +45,8 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
   public static readonly viewType = 'rsibox.controlCenter';
 
   private view: vscode.WebviewView | undefined;
+  private webviewReady = false;
+  private pendingOpenCreatePanel = false;
   private state: ControlCenterState;
   private readonly callbacks: ControlCenterCallbacks;
 
@@ -62,6 +65,7 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
     _token: vscode.CancellationToken,
   ): void {
     this.view = webviewView;
+    this.webviewReady = false;
     webviewView.webview.options = {
       enableScripts: true,
       // The view loads no local files; deny all local resource access.
@@ -80,13 +84,20 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
         return;
       }
       if (msg.type === 'ready') {
+        this.webviewReady = true;
         this.postState();
+        this.postVisibility(webviewView.visible);
+        if (this.pendingOpenCreatePanel) {
+          this.pendingOpenCreatePanel = false;
+          void webviewView.webview.postMessage({ type: 'openCreatePanel' });
+        }
       }
       this.callbacks.onMessage(msg);
     });
 
     webviewView.onDidChangeVisibility(() => {
       this.callbacks.onVisibilityChanged(webviewView.visible);
+      this.postVisibility(webviewView.visible);
       if (webviewView.visible) {
         this.postState();
       }
@@ -94,6 +105,7 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
 
     webviewView.onDidDispose(() => {
       this.view = undefined;
+      this.webviewReady = false;
       this.callbacks.onVisibilityChanged(false);
     });
   }
@@ -106,21 +118,33 @@ export class RsiboxControlCenterProvider implements vscode.WebviewViewProvider {
   openCreatePanel(): void {
     if (this.view) {
       this.view.show(true);
-      void this.view.webview.postMessage({ type: 'openCreatePanel' });
+      if (this.webviewReady) {
+        void this.view.webview.postMessage({ type: 'openCreatePanel' });
+        return;
+      }
     }
+    this.pendingOpenCreatePanel = true;
   }
 
   closeCreatePanel(): void {
-    if (this.view) {
+    this.pendingOpenCreatePanel = false;
+    if (this.view && this.webviewReady) {
       void this.view.webview.postMessage({ type: 'closeCreatePanel' });
     }
   }
 
   private postState(): void {
-    if (!this.view) {
+    if (!this.view || !this.webviewReady) {
       return;
     }
     void this.view.webview.postMessage({ type: 'state', state: this.state });
+  }
+
+  private postVisibility(visible: boolean): void {
+    if (!this.view || !this.webviewReady) {
+      return;
+    }
+    void this.view.webview.postMessage({ type: 'visibility', visible });
   }
 }
 
@@ -776,18 +800,6 @@ export function buildControlCenterHtml(nonce: string, cspSource: string): string
   .meta-pill-region {
     color: var(--muted);
   }
-  .meta-pill-jupyter {
-    color: var(--rsibox-matcha);
-    border-color: var(--rsibox-matcha-border);
-    background: var(--rsibox-matcha-tint);
-  }
-  .pill-dot {
-    width: 5px;
-    height: 5px;
-    border-radius: 50%;
-    background: currentColor;
-    flex-shrink: 0;
-  }
   .spec-summary {
     font-size: 11px;
     color: var(--muted);
@@ -1014,8 +1026,8 @@ export function buildControlCenterHtml(nonce: string, cspSource: string): string
     }
     const pct = total ? Math.max(0, Math.min(100, (rem / total) * 100)) : null;
     let urgency = 'normal';
-    if (rem < 15 * 60000) urgency = 'critical';
-    else if (rem < 60 * 60000) urgency = 'warn';
+    if (rem < 5 * 60000) urgency = 'critical';
+    else if (rem < 15 * 60000) urgency = 'warn';
     return { text: formatDuration(rem) + ' left', pct, urgency };
   }
 
@@ -1374,8 +1386,8 @@ export function buildControlCenterHtml(nonce: string, cspSource: string): string
       const ttl = computeTtl(box, now);
       const compat = isCodeCompatible(box);
       const isConnecting = appState.connectingBoxId === box.id;
+      const isJupyterStarting = Array.isArray(appState.startingJupyterBoxIds) && appState.startingJupyterBoxIds.includes(box.id);
       const isRunning = box.state === 'running';
-      const hasJupyterTunnel = Array.isArray(box.tunnels) && box.tunnels.some((t) => t.port === 8888);
 
       const ttlHtml = !TERMINAL_STATES.has(box.state)
         ? '<div class="ttl-block" data-ttl-box="' + esc(box.id) + '">' +
@@ -1410,7 +1422,6 @@ export function buildControlCenterHtml(nonce: string, cspSource: string): string
           '<div class="box-specs">' +
             (accLabel ? '<span class="meta-pill meta-pill-gpu' + (isRunning ? ' active' : '') + '">' + esc(accLabel) + '</span>' : '') +
             (box.region ? '<span class="meta-pill meta-pill-region" title="Region">' + esc(box.region) + '</span>' : '') +
-            (hasJupyterTunnel ? '<span class="meta-pill meta-pill-jupyter" title="Jupyter ingress active on port 8888"><span class="pill-dot"></span>Jupyter :8888</span>' : '') +
             (specs.length ? '<span class="spec-summary">' + esc(specs.join(' · ')) + '</span>' : '') +
           '</div>' +
           ttlHtml +
@@ -1418,7 +1429,9 @@ export function buildControlCenterHtml(nonce: string, cspSource: string): string
             '<button class="card-btn card-btn-accent" data-desktop="' + esc(box.id) + '" ' + (!compat.ok || isConnecting ? 'disabled' : '') + ' title="' + esc(compat.ok ? 'Connect via Remote Tunnels in Desktop VS Code' : compat.reason) + '">' +
               (isConnecting ? 'Connecting…' : 'Desktop VS Code') +
             '</button>' +
-            '<button class="card-btn" data-jupyter="' + esc(box.id) + '" ' + (!isRunning || isConnecting ? 'disabled' : '') + ' title="' + esc(isRunning ? 'Attach Jupyter Kernel (.ipynb) — zero web redirect' : 'Box must be running to attach Jupyter') + '">Jupyter</button>' +
+            '<button class="card-btn" data-jupyter="' + esc(box.id) + '" ' + (!isRunning || isConnecting || isJupyterStarting ? 'disabled' : '') + ' title="' + esc(isJupyterStarting ? 'Starting Jupyter server…' : isRunning ? 'Attach Jupyter Kernel (.ipynb) — private port connection' : 'Box must be running to attach Jupyter') + '">' +
+              (isJupyterStarting ? 'Starting…' : 'Jupyter') +
+            '</button>' +
             '<button class="card-btn" data-web="' + esc(box.id) + '" ' + (!compat.ok || isConnecting ? 'disabled' : '') + ' title="' + esc(compat.ok ? 'Open in vscode.dev in browser' : compat.reason) + '">Web</button>' +
             '<button class="card-btn card-btn-more" data-more="' + esc(box.id) + '" title="More actions">···</button>' +
           '</div>' +
@@ -1478,7 +1491,26 @@ export function buildControlCenterHtml(nonce: string, cspSource: string): string
     }
   }
 
-  setInterval(tickTtls, 1000);
+  let viewVisible = !document.hidden;
+  let ttlTimer = null;
+
+  function syncTtlTimer() {
+    const hasExpiring = Boolean(
+      appState &&
+      appState.boxes &&
+      appState.boxes.some((b) => !TERMINAL_STATES.has(b.state) && b.expiresMs != null),
+    );
+    const shouldRun = viewVisible && !document.hidden && hasExpiring;
+    if (shouldRun && ttlTimer === null) {
+      tickTtls();
+      ttlTimer = setInterval(tickTtls, 1000);
+    } else if (!shouldRun && ttlTimer !== null) {
+      clearInterval(ttlTimer);
+      ttlTimer = null;
+    }
+  }
+
+  document.addEventListener('visibilitychange', syncTtlTimer);
 
   window.addEventListener('message', (event) => {
     const msg = event.data;
@@ -1489,6 +1521,10 @@ export function buildControlCenterHtml(nonce: string, cspSource: string): string
       renderBanners();
       renderCreatePanel();
       renderMainBody();
+      syncTtlTimer();
+    } else if (msg.type === 'visibility') {
+      viewVisible = Boolean(msg.visible);
+      syncTtlTimer();
     } else if (msg.type === 'openCreatePanel') {
       createOpen = true;
       renderCreatePanel();

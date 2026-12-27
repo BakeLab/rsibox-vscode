@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import * as esbuild from 'esbuild';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const sdkEntry = path.resolve(__dirname, 'third_party/inf_rsibox_sdk/typescript/src/index.ts');
+const sdkEntry = path.resolve(__dirname, 'third_party/rsibox_sdk/typescript/src/index.ts');
 
 const watch = process.argv.includes('--watch');
 const minify = process.argv.includes('--minify');
@@ -20,6 +20,9 @@ const shared = {
   sourcemap: true,
   alias: {
     '@rsibox/sdk': sdkEntry,
+  },
+  loader: {
+    '.sh': 'text',
   },
   logLevel: 'info',
 };

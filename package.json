@@ -143,7 +143,7 @@
         "rsibox.defaultWorkspacePath": {
           "type": "string",
           "default": "/root/workspace",
-          "description": "Default remote folder path opened inside Desktop VS Code and used as the Jupyter server workspace."
+          "description": "Default remote folder path opened inside Desktop VS Code / VS Code Web, used as the default upload directory, and used as the Jupyter server workspace."
         }
       }
     }

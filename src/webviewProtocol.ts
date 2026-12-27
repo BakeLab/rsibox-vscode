@@ -29,7 +29,6 @@ const MAX_NAME_LEN = 1024;
 const MAX_RESOURCE = 1_000_000;
 const ACCELERATOR_RE = /^[a-z0-9][a-z0-9._=-]{0,63}$/i;
 const LIFE_RE = /^(?:\d{1,6}[smhd])+$/;
-const REGION_RE = /^[a-z0-9][a-z0-9-]{0,63}$/i;
 
 type Rec = Record<string, unknown>;
 
@@ -50,7 +49,7 @@ export function parseCreateBoxInput(raw: unknown): CreateBoxInput | undefined {
     return undefined;
   }
   const out: CreateBoxInput = {};
-  const { name, cores, memoryGiB, diskGiB, accelerator, acceleratorCount, life, region, network } = raw;
+  const { name, cores, memoryGiB, diskGiB, accelerator, acceleratorCount, life, network } = raw;
 
   if (name !== undefined) {
     if (typeof name !== 'string' || name.length > MAX_NAME_LEN) return undefined;
@@ -79,10 +78,6 @@ export function parseCreateBoxInput(raw: unknown): CreateBoxInput | undefined {
   if (life !== undefined) {
     if (typeof life !== 'string' || !LIFE_RE.test(life)) return undefined;
     out.life = life;
-  }
-  if (region !== undefined) {
-    if (typeof region !== 'string' || !REGION_RE.test(region)) return undefined;
-    out.region = region;
   }
   if (network !== undefined) {
     if (network !== 'gateway' && network !== 'none') return undefined;

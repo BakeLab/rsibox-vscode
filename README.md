@@ -9,7 +9,7 @@ Powered directly by the official `@rsibox/sdk` TypeScript SDK — **no separate 
   <img src="docs/screenshots/overview-light.png" alt="RSIBox Control Center beside a sample notebook" width="1440">
 </picture>
 
-*UI preview with sample data. Control Center with GPU, region, Jupyter ingress and lifetime indicators. The surrounding editor and notebook output are illustrative.*
+*UI preview with sample data. Control Center with GPU, region, and lifetime indicators. The surrounding editor and notebook output are illustrative.*
 
 ## Features
 
@@ -19,10 +19,10 @@ Powered directly by the official `@rsibox/sdk` TypeScript SDK — **no separate 
   - Automatically detects `RSIBOX_API_KEY`, `RSIBOX_PROJECT`, `RSIBOX_API_URL`, and existing browser sessions created by `rsibox login` (`~/.config/rsibox/session-*.json`).
 - **Seamless Local `.ipynb` GPU Kernels (`RSIBox GPU Sandboxes`)**: Soft-integrates with Microsoft's official `ms-toolsai.jupyter` `JupyterServerProvider` API (`createJupyterServerCollection`) so your running RSIBox GPU sandboxes appear natively inside VS Code's **Select Kernel** picker:
   - **Zero web redirect & zero GitHub OAuth / Remote Tunnels required**: bootstraps a headless `jupyter-server` secured by a 256-bit random token and forwards it locally over an authenticated, certificate-pinned `@rsibox/sdk` private port connection (no public ingress needed; works with both `gateway` and `none` networking).
-  - **Idempotent reuse & caching**: reattaches to an existing running `jupyter-server` without disturbing active kernels or GPU memory, and caches resolved connections in memory (automatically invalidated on box stop, project switch, sign-out, or refresh).
+  - **Idempotent reuse & caching**: reattaches to an existing running `jupyter-server` without disturbing active kernels or GPU memory, and caches resolved connections in memory (automatically invalidated on box stop, project switch, sign-out, or unhealthy tunnel detection).
   - **Create new GPU sandboxes from the Kernel Picker**: choose **Create New RSIBox GPU Sandbox for Jupyter...** directly inside any `.ipynb` notebook to provision and attach a fresh GPU sandbox without leaving your editor.
-  - **Active Jupyter & Multi-Region Visibility**: highlights running boxes that already expose port `8888` and displays `[region]` badges across the Control Center, QuickPick, and Kernel Picker.
-- **Activity Bar Control Center**: View all active and past Boxes (with GPU, `[region]`, and `Jupyter :8888` badges), switch projects, and monitor live 1-second TTL countdowns with expiration warnings.
+  - **Multi-Region Visibility**: displays `[region]` and GPU badges across the Control Center, QuickPick, and Kernel Picker.
+- **Activity Bar Control Center**: View all active and past Boxes (with GPU and `[region]` badges), switch projects, and monitor live 1-second TTL countdowns with expiration warnings.
 - **Dynamic Box Creation**: Collapsible Create Box panel populated directly from the RSIBox Project Offers API (CPU-only + offered GPU models/counts, quick resource presets, lifetime pills, and network mode).
 - **One-Click Desktop VS Code, Jupyter & Web Connections**:
   - **Jupyter**: starts or attaches to the sandbox's headless `jupyter-server` and opens the native `.ipynb` Notebook Kernel Picker (or guides one-click install of `ms-toolsai.jupyter`).
@@ -52,8 +52,8 @@ Powered directly by the official `@rsibox/sdk` TypeScript SDK — **no separate 
 
 1. Open any local `.ipynb` file in VS Code.
 2. Click **Select Kernel** → **RSIBox GPU Sandboxes**.
-3. Pick a running sandbox (boxes with active `Jupyter :8888` ingress and GPU accelerators appear first, annotated with `[region]` and GPU model) — or pick **Create New RSIBox GPU Sandbox for Jupyter...** to launch a new one on demand.
-4. Run cells locally in VS Code while executing on your remote RSIBox GPU over the sandbox's unified virtual ingress domain.
+3. Pick a running sandbox (boxes with GPU accelerators appear first, annotated with `[region]` and GPU model) — or pick **Create New RSIBox GPU Sandbox for Jupyter...** to launch a new one on demand.
+4. Run cells locally in VS Code while executing on your remote RSIBox GPU over an authenticated, certificate-pinned private port connection.
 
 ## Configuration
 
@@ -61,7 +61,7 @@ Powered directly by the official `@rsibox/sdk` TypeScript SDK — **no separate 
 | --- | --- | --- |
 | `rsibox.apiUrl` | `""` | Optional RSIBox API origin override (defaults to `RSIBOX_API_URL` or `https://rsibox.ai`). |
 | `rsibox.refreshIntervalSeconds` | `15` | Auto-refresh interval in seconds while the RSIBox sidebar is visible. |
-| `rsibox.defaultWorkspacePath` | `"/root/workspace"` | Default remote folder opened inside Desktop VS Code and used as the Jupyter server workspace. |
+| `rsibox.defaultWorkspacePath` | `"/root/workspace"` | Default remote folder opened inside Desktop VS Code / VS Code Web, used as the default upload directory, and used as the Jupyter server workspace. |
 
 ## Command Palette Commands
 
