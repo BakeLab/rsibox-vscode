@@ -157,7 +157,7 @@ function openP2PCliForward(
         shell: false,
       });
     } catch (err) {
-      reject(err);
+      reject(err instanceof Error ? err : new Error(String(err)));
       return;
     }
 
@@ -245,7 +245,9 @@ function openP2PCliForward(
         return;
       }
       const rawUrl =
-        parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>).url : undefined;
+        parsed !== null && typeof parsed === 'object'
+          ? (parsed as Record<string, unknown>).url
+          : undefined;
       const match = typeof rawUrl === 'string' ? LOOPBACK_HTTP_URL_RE.exec(rawUrl) : null;
       const localPort = match ? Number(match[1]) : 0;
       if (!match || localPort < 1 || localPort > 65535) {
@@ -813,7 +815,7 @@ export class RsiboxSdkClient {
     let supportsP2P = false;
     try {
       const health = await client.computeHealth(signal);
-      supportsP2P = Array.isArray(health?.sandbox_features) && health.sandbox_features.includes('p2p_sessions');
+      supportsP2P = Array.isArray(health.sandbox_features) && health.sandbox_features.includes('p2p_sessions');
     } catch {
       supportsP2P = false;
     }

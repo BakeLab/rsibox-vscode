@@ -1080,21 +1080,23 @@ describe('RsiboxSdkClient', () => {
       });
 
       const info = await client.startJupyter('sbx_p2p', { port: 8888 });
+      assert.ok(info.isHealthy);
+      assert.ok(info.close);
       try {
         assert.equal(info.url, 'http://127.0.0.1:52345');
         assert.equal(info.wsUrl, 'ws://127.0.0.1:52345');
-        assert.equal(info.isHealthy?.(), true);
+        assert.equal(info.isHealthy(), true);
         const dumped = await fs.readFile(envDump, 'utf8');
-        const [argvPart, urlPart, keyPart, projPart] = dumped.split('|');
-        assert.ok(argvPart?.includes('box port-forward sbx_p2p 0:8888 --expose --transport auto --json'));
-        assert.ok(!argvPart?.includes('rsi_vscode_secret'));
+        const [argvPart = '', urlPart, keyPart, projPart] = dumped.split('|');
+        assert.ok(argvPart.includes('box port-forward sbx_p2p 0:8888 --expose --transport auto --json'));
+        assert.ok(!argvPart.includes('rsi_vscode_secret'));
         assert.equal(urlPart, 'https://rsibox.example');
         assert.equal(keyPart, 'rsi_vscode_secret');
         assert.equal(projPart, 'ml-vscode');
       } finally {
-        await info.close?.();
+        await info.close();
       }
-      assert.equal(info.isHealthy?.(), false);
+      assert.equal(info.isHealthy(), false);
 
       // Missing CLI falls back to SDK connectSandboxPort.
       let privateCalled = false;
