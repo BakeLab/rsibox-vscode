@@ -152,9 +152,11 @@
     "compile": "npm run typecheck && npm run build",
     "typecheck": "tsc --noEmit",
     "build": "node esbuild.mjs",
+    "build:helper": "bash scripts/build-helper.sh",
     "watch": "node esbuild.mjs --watch",
     "test": "node esbuild.mjs --tests && node --test dist-test/*.test.js",
-    "package": "npx @vscode/vsce package --no-dependencies",
+    "package": "bash scripts/build-helper.sh && npx @vscode/vsce package --no-dependencies",
+    "package:target": "bash scripts/package-vsix.sh",
     "vscode:prepublish": "npm run build",
     "lint": "eslint . --max-warnings=0"
   },

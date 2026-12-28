@@ -76,6 +76,8 @@ Official VS Code extension for managing [RSIBox](https://rsibox.ai) cloud CPU an
 
 ## Local Development
 
+Requires Node.js 20+ and Go 1.26+ (to build the bundled native connection helper from `third_party/rsibox_sdk`).
+
 ```bash
 git clone --recurse-submodules https://github.com/BakeLab/rsibox-vscode.git
 cd rsibox-vscode
@@ -83,5 +85,7 @@ npm install
 npm run compile
 npm test
 npm run package
-code --install-extension rsibox-vscode-0.2.0.vsix
+# Or package for a specific VS Code target platform:
+npm run package:target -- darwin-arm64
+code --install-extension rsibox-vscode-*.vsix
 ```

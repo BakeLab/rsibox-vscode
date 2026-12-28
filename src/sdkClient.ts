@@ -1,5 +1,6 @@
 import { spawn as spawnChild, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { constants as fsConstants } from 'node:fs';
 import { writeAll } from './fileWrites';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
@@ -103,9 +104,27 @@ export interface RsiboxSdkClientOptions {
   onClientReset?: () => void;
   fetch?: typeof globalThis.fetch;
   clientFactory?: (opts: RsiboxClientOptions) => RsiboxClient;
+  extensionPath?: string;
   cliBinary?: string;
   spawnProcess?: typeof spawnChild;
   codeReadyTimeoutMs?: number;
+}
+
+async function resolveBundledCliBinary(
+  extensionPath: string | undefined,
+  platform: NodeJS.Platform = process.platform,
+): Promise<string | undefined> {
+  if (extensionPath === undefined || extensionPath.length === 0) {
+    return undefined;
+  }
+  const binaryName = platform === 'win32' ? 'rsibox.exe' : 'rsibox';
+  const candidate = path.join(extensionPath, 'bin', binaryName);
+  try {
+    await fs.access(candidate, platform === 'win32' ? fsConstants.R_OK : fsConstants.X_OK);
+    return candidate;
+  } catch {
+    return undefined;
+  }
 }
 
 interface PortForwardHandle {
@@ -819,8 +838,8 @@ export class RsiboxSdkClient {
     } catch {
       supportsP2P = false;
     }
+    reportLine('Connecting to sandbox…');
     if (supportsP2P) {
-      reportLine('Opening direct P2P port connection…');
       const env: NodeJS.ProcessEnv = { ...process.env };
       const apiUrl = this.opts.getApiUrl()?.trim();
       const project = this.opts.getProject()?.trim();
@@ -834,23 +853,33 @@ export class RsiboxSdkClient {
       if (apiKey) {
         env.RSIBOX_API_KEY = apiKey;
       }
-      try {
-        return await openP2PCliForward(
-          this.opts.cliBinary ?? 'rsibox',
-          this.opts.spawnProcess ?? spawnChild,
-          boxId,
-          port,
-          env,
-          signal,
-        );
-      } catch (err) {
-        if (!(err instanceof CliUnsupportedError)) {
-          throw err;
+      const candidates: string[] = [];
+      if (this.opts.cliBinary !== undefined && this.opts.cliBinary.length > 0) {
+        candidates.push(this.opts.cliBinary);
+      } else {
+        const bundled = await resolveBundledCliBinary(this.opts.extensionPath);
+        if (bundled !== undefined) {
+          candidates.push(bundled);
         }
-        reportLine('rsibox CLI with P2P support not found; falling back to private port connection…');
+        candidates.push('rsibox');
       }
-    } else {
-      reportLine('Opening private port connection…');
+      for (const candidate of candidates) {
+        try {
+          return await openP2PCliForward(
+            candidate,
+            this.opts.spawnProcess ?? spawnChild,
+            boxId,
+            port,
+            env,
+            signal,
+          );
+        } catch (err) {
+          if (!(err instanceof CliUnsupportedError)) {
+            throw err;
+          }
+          this.opts.log(`[sdk] Connection helper unavailable (${candidate}): ${err.message}`);
+        }
+      }
     }
     return client.connectSandboxPort(boxId, port);
   }

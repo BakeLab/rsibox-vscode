@@ -43,6 +43,7 @@ export function activate(context: vscode.ExtensionContext): void {
     getConfig().get<string>('defaultWorkspacePath', '/root/workspace').trim() || '/root/workspace';
 
   const client = new RsiboxSdkClient({
+    extensionPath: context.extensionPath,
     getApiUrl: () => getConfig().get<string>('apiUrl', ''),
     getApiKey: async () => context.secrets.get(SECRET_API_KEY),
     getProject: () => context.globalState.get<string>(STATE_ACTIVE_PROJECT),
