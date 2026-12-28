@@ -1,4 +1,5 @@
 import * as assert from 'node:assert/strict';
+import { spawn as spawnChild } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
@@ -1125,6 +1126,36 @@ describe('RsiboxSdkClient', () => {
       assert.equal(privateCalled, true);
       assert.equal(fb.url, 'http://127.0.0.1:49999');
       await fb.close?.();
+
+      // Bundled helper inside extensionPath/bin/rsibox is preferred automatically.
+      const extDir = path.join(tmpDir, 'ext');
+      const bundledDir = path.join(extDir, 'bin');
+      await fs.mkdir(bundledDir, { recursive: true });
+      const bundledName = process.platform === 'win32' ? 'rsibox.exe' : 'rsibox';
+      const bundledPath = path.join(bundledDir, bundledName);
+      await fs.copyFile(fakeCli, bundledPath);
+      await fs.chmod(bundledPath, 0o755);
+      let spawnedCommand = '';
+      const bundledClient = new RsiboxSdkClient({
+        extensionPath: extDir,
+        getApiUrl: () => 'https://rsibox.example',
+        getApiKey: async () => 'rsi_vscode_secret',
+        getProject: () => 'ml-vscode',
+        setProject: async () => undefined,
+        log: () => undefined,
+        fetch: mockFetch,
+        spawnProcess: ((...spawnArgs: Parameters<typeof spawnChild>) => {
+          spawnedCommand = spawnArgs[0];
+          return spawnChild(...spawnArgs);
+        }) as typeof spawnChild,
+      });
+      const bundledInfo = await bundledClient.startJupyter('sbx_p2p', { port: 8888 });
+      try {
+        assert.equal(spawnedCommand, bundledPath);
+        assert.equal(bundledInfo.url, 'http://127.0.0.1:52345');
+      } finally {
+        await bundledInfo.close?.();
+      }
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }

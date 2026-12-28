@@ -20,6 +20,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.5"
       - uses: actions/setup-node@v4
         with:
           node-version: 20
@@ -28,11 +31,19 @@ jobs:
       - run: npm run lint
       - run: npm run typecheck
       - run: sudo apt-get update && sudo apt-get install -y shellcheck
+      - run: shellcheck scripts/build-helper.sh scripts/package-vsix.sh
       - run: npm test
         env:
           RSIBOX_REQUIRE_SHELLCHECK: 1
       - run: npm run build
-      - run: npx @vscode/vsce package --no-dependencies
+      - name: Package platform VSIX bundles with native connection helper
+        run: |
+          for target in linux-x64 linux-arm64 darwin-x64 darwin-arm64 win32-x64; do
+            bash scripts/package-vsix.sh "$target"
+            if [ "$target" = "linux-x64" ]; then
+              ./bin/rsibox version
+            fi
+          done
       - name: Use minimum extension-host Node runtime
         uses: actions/setup-node@v4
         with:
