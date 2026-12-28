@@ -2,7 +2,7 @@
   "name": "rsibox-vscode",
   "displayName": "RSIBox",
   "description": "Manage RSIBox cloud GPU & CPU sandboxes, attach local .ipynb notebooks directly to GPU Jupyter kernels, and connect via Remote Tunnels.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "publisher": "rsibox",
   "license": "MIT",
   "icon": "media/icon.png",
