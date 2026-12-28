@@ -709,9 +709,13 @@ export class RsiboxSdkClient {
       const client = await this.getClient();
 
       const created = !boxId?.trim();
+      const gatewayFeatures = await this.getGatewayFeatures(client, signal);
       let box: SandboxResponse;
       if (created) {
         const req = buildJupyterCreateSandboxRequest(opts);
+        if (req.spec !== undefined && gatewayFeatures.has('exposed_ports')) {
+          req.spec.exposed_ports = [{ port, name: 'jupyter', protocol: 'http' }];
+        }
         reportLine('Submitting Jupyter sandbox create request…');
         const submitted = await client.createSandbox(req, { signal });
         reportLine(`Box ${submitted.id} (${submitted.state}) — waiting until running…`);
@@ -774,7 +778,14 @@ export class RsiboxSdkClient {
       assertExecSucceeded(execResult, 'Jupyter bootstrap', { includeStderr: true });
 
       const ready = parseJupyterReadyOutput(execResult.stdout);
-      const forward = await this.openJupyterForward(client, box.id, port, reportLine, signal);
+      const forward = await this.openJupyterForward(
+        client,
+        box.id,
+        port,
+        gatewayFeatures.has('p2p_sessions'),
+        reportLine,
+        signal,
+      );
       if (signal?.aborted) {
         await forward.close();
         throw abortReason(signal);
@@ -824,20 +835,29 @@ export class RsiboxSdkClient {
     }
   }
 
+  private async getGatewayFeatures(
+    client: RsiboxClient,
+    signal: AbortSignal | undefined,
+  ): Promise<Set<string>> {
+    try {
+      const health = await client.computeHealth(signal);
+      if (Array.isArray(health.sandbox_features)) {
+        return new Set(health.sandbox_features);
+      }
+    } catch {
+      // Older gateways without /compute/healthz sandbox_features fall back cleanly.
+    }
+    return new Set();
+  }
+
   private async openJupyterForward(
     client: RsiboxClient,
     boxId: string,
     port: number,
+    supportsP2P: boolean,
     reportLine: (line: string) => void,
     signal: AbortSignal | undefined,
   ): Promise<PortForwardHandle> {
-    let supportsP2P = false;
-    try {
-      const health = await client.computeHealth(signal);
-      supportsP2P = Array.isArray(health.sandbox_features) && health.sandbox_features.includes('p2p_sessions');
-    } catch {
-      supportsP2P = false;
-    }
     reportLine('Connecting to sandbox…');
     if (supportsP2P) {
       const env: NodeJS.ProcessEnv = { ...process.env };
