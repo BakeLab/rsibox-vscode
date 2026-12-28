@@ -213,7 +213,7 @@ function openP2PCliForward(
     signal?.addEventListener('abort', onAbort, { once: true });
 
     const startTimer = setTimeout(() => {
-      failStart(new Error('Timed out waiting for rsibox P2P port-forward listener.'));
+      failStart(new Error('Timed out connecting to sandbox.'));
     }, P2P_CLI_START_TIMEOUT_MS);
 
     child.stderr?.setEncoding('utf8');
@@ -241,7 +241,7 @@ function openP2PCliForward(
       try {
         parsed = JSON.parse(firstLine);
       } catch (err) {
-        failStart(new Error(`Invalid P2P port-forward JSON: ${String(err)}`));
+        failStart(new Error(`Unexpected sandbox connection response: ${String(err)}`));
         return;
       }
       const rawUrl =
@@ -251,7 +251,7 @@ function openP2PCliForward(
       const match = typeof rawUrl === 'string' ? LOOPBACK_HTTP_URL_RE.exec(rawUrl) : null;
       const localPort = match ? Number(match[1]) : 0;
       if (!match || localPort < 1 || localPort > 65535) {
-        failStart(new Error(`Invalid P2P port-forward loopback URL: ${String(rawUrl)}`));
+        failStart(new Error(`Invalid sandbox connection endpoint: ${String(rawUrl)}`));
         return;
       }
       url = rawUrl as string;
@@ -292,13 +292,13 @@ function openP2PCliForward(
         } else {
           failStart(
             new Error(
-              `rsibox P2P port-forward exited early (code ${code ?? 'null'})${detail ? `: ${detail}` : ''}`,
+              `Failed to connect to sandbox (exit code ${code ?? 'null'})${detail ? `: ${detail}` : ''}`,
             ),
           );
         }
       } else if (!closed && code !== 0) {
         bgError = new Error(
-          `rsibox P2P port-forward exited with code ${code ?? 'null'}${detail ? `: ${detail}` : ''}`,
+          `Sandbox connection closed unexpectedly (exit code ${code ?? 'null'})${detail ? `: ${detail}` : ''}`,
         );
       }
     });
